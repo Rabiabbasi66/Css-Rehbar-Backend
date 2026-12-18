@@ -1,0 +1,9 @@
+.env
+.env.*
+secrets/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+.vercel/

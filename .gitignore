@@ -1,0 +1,21 @@
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Secrets / Firebase service account keys
+secrets/
+service-account*.json
+firebase-service-account*.json
+*firebase-adminsdk*.json
+serviceAccountKey.json
+*.pem
+*.p12
+
+# Python / local artifacts
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+storage/
+.vercel/

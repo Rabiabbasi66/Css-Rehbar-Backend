@@ -100,8 +100,7 @@ class MongoFileStorage(FileStorage):
             raise FileStorageError("Could not delete file.") from exc
 
 
-def get_file_storage(db=Depends(get_database)) -> FileStorage:
-    settings = get_settings()
+def create_file_storage(settings, db) -> FileStorage:
     if settings.storage_backend == "local":
         root = Path(settings.storage_local_path)
         if not root.is_absolute():
@@ -110,3 +109,7 @@ def get_file_storage(db=Depends(get_database)) -> FileStorage:
     if settings.storage_backend == "mongodb":
         return MongoFileStorage(db)
     raise FileStorageError("Unsupported storage backend.")
+
+
+def get_file_storage(db=Depends(get_database)) -> FileStorage:
+    return create_file_storage(get_settings(), db)

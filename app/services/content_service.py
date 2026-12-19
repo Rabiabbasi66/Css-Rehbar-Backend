@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import re
@@ -305,6 +306,7 @@ def create_past_paper(
         "fileSize": len(data),
         "mimeType": "application/pdf",
         "source": "upload",
+        "sha256": hashlib.sha256(data).hexdigest(),
         "storageKey": storage_key,
         "uploadedAt": now,
         "uploadedBy": uploaded_by,
@@ -324,6 +326,99 @@ def create_past_paper(
         db[PAST_PAPERS_COLLECTION].insert_one(document)
     except Exception:
         logger.exception("Failed to save past paper metadata; cleaning up stored PDF")
+        try:
+            storage.delete(storage_key)
+        except FileStorageError:
+            logger.exception("Could not clean up stored PDF after metadata failure")
+        raise AppError(
+            503,
+            "DATABASE_UNAVAILABLE",
+            "The database is temporarily unavailable. Please try again.",
+        )
+
+    return serialize_past_paper(document)
+
+
+def find_past_paper_by_sha256(db, sha256: str) -> dict | None:
+    digest = (sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+    try:
+        return db[PAST_PAPERS_COLLECTION].find_one({"sha256": digest})
+    except Exception:
+        logger.exception("Failed to look up past paper by sha256")
+        raise AppError(
+            503,
+            "DATABASE_UNAVAILABLE",
+            "The database is temporarily unavailable. Please try again.",
+        )
+
+
+def import_past_paper(
+    db,
+    storage: FileStorage,
+    *,
+    file_name: str,
+    data: bytes,
+    title: str,
+    subject: str,
+    year: str,
+    source_url: str,
+    provenance: str = "official",
+    max_pdf_bytes: int,
+) -> dict:
+    """Idempotent FPSC import path: same validation/storage as admin upload,
+    but tagged with official provenance instead of an uploader."""
+    safe_name, clean_title, clean_year, subject_record = _validate_pdf_upload(
+        file_name=file_name,
+        content_type="application/pdf",
+        data=data,
+        title=title,
+        subject=subject,
+        year=year,
+        max_pdf_bytes=max_pdf_bytes,
+    )
+    sha256 = hashlib.sha256(data).hexdigest()
+    existing = find_past_paper_by_sha256(db, sha256)
+    if existing:
+        return serialize_past_paper(existing)
+
+    paper_id = f"pp-{uuid4().hex}"
+    storage_key = f"{paper_id}.pdf"
+    now = _utcnow()
+    document = {
+        "_id": paper_id,
+        "id": paper_id,
+        "fileName": safe_name,
+        "title": clean_title,
+        "subject": subject_record["title"],
+        "year": clean_year,
+        "paperCode": subject_record["code"],
+        "fileSize": len(data),
+        "mimeType": "application/pdf",
+        "source": "fpsc.gov.pk",
+        "provenance": provenance,
+        "sourceUrl": (source_url or "").strip()[:1000],
+        "sha256": sha256,
+        "storageKey": storage_key,
+        "uploadedAt": now,
+        "uploadedBy": "fpsc-import",
+    }
+
+    try:
+        storage.save(storage_key, data)
+    except FileStorageError:
+        logger.exception("Failed to store imported past paper PDF")
+        raise AppError(
+            503,
+            "STORAGE_UNAVAILABLE",
+            "File storage is temporarily unavailable. Please try again.",
+        )
+
+    try:
+        db[PAST_PAPERS_COLLECTION].insert_one(document)
+    except Exception:
+        logger.exception("Failed to save imported past paper metadata; cleaning up stored PDF")
         try:
             storage.delete(storage_key)
         except FileStorageError:

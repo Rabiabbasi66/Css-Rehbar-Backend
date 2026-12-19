@@ -154,7 +154,10 @@ def test_admin_upload_persists_metadata_and_blob_separately(
     assert "data" not in stored
     assert local_storage.read(stored["storageKey"]) == PDF_BYTES
 
-    public_list = api_client.get("/api/past-papers")
+    student_token = allow_student(token_verifier)
+    student_headers = auth_header(student_token)
+
+    public_list = api_client.get("/api/past-papers", headers=student_headers)
     assert public_list.status_code == 200
     papers = public_list.json()["papers"]
     assert len(papers) == 1
@@ -162,30 +165,38 @@ def test_admin_upload_persists_metadata_and_blob_separately(
     assert "storageKey" not in papers[0]
 
     filtered = api_client.get(
-        "/api/past-papers", params={"subject": "Pakistan Affairs", "year": "2024"}
+        "/api/past-papers",
+        params={"subject": "Pakistan Affairs", "year": "2024"},
+        headers=student_headers,
     )
     assert len(filtered.json()["papers"]) == 1
     assert (
         api_client.get(
-            "/api/past-papers", params={"subject": "Current Affairs", "year": "2024"}
+            "/api/past-papers",
+            params={"subject": "Current Affairs", "year": "2024"},
+            headers=student_headers,
         ).json()["papers"]
         == []
     )
     assert (
         api_client.get(
-            "/api/past-papers", params={"subject": "Pakistan Affairs", "year": "2023"}
+            "/api/past-papers",
+            params={"subject": "Pakistan Affairs", "year": "2023"},
+            headers=student_headers,
         ).json()["papers"]
         == []
     )
 
-    file_response = api_client.get(body["pdfUrl"])
+    file_response = api_client.get(body["pdfUrl"], headers=student_headers)
     assert file_response.status_code == 200
     assert file_response.content == PDF_BYTES
     assert file_response.headers["content-type"].startswith("application/pdf")
     assert file_response.headers["content-disposition"].startswith("inline;")
     assert file_response.headers["x-content-type-options"] == "nosniff"
 
-    download_response = api_client.get(body["pdfUrl"], params={"download": "1"})
+    download_response = api_client.get(
+        body["pdfUrl"], params={"download": "1"}, headers=student_headers
+    )
     assert download_response.status_code == 200
     assert download_response.headers["content-disposition"].startswith("attachment;")
     assert "paper.pdf" in download_response.headers["content-disposition"]
@@ -265,9 +276,10 @@ def test_admin_upload_cleans_blob_when_metadata_insert_fails(
 
 
 def test_missing_past_paper_metadata_and_blob_return_not_found(
-    api_client: TestClient, mongo_db, local_storage
+    api_client: TestClient, token_verifier, mongo_db, local_storage
 ) -> None:
-    response = api_client.get("/api/past-papers/missing/file")
+    student_headers = auth_header(allow_student(token_verifier))
+    response = api_client.get("/api/past-papers/missing/file", headers=student_headers)
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "PAST_PAPER_NOT_FOUND"
 
@@ -284,7 +296,9 @@ def test_missing_past_paper_metadata_and_blob_return_not_found(
             "storageKey": "pp-missing-blob.pdf",
         }
     )
-    response = api_client.get("/api/past-papers/pp-missing-blob/file")
+    response = api_client.get(
+        "/api/past-papers/pp-missing-blob/file", headers=student_headers
+    )
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "PAST_PAPER_FILE_NOT_FOUND"
 
@@ -567,7 +581,7 @@ def test_cors_headers_present_on_rate_limit_error(mongo_db) -> None:
         with TestClient(limited_app) as client:
             headers = {"Origin": "http://localhost:5173"}
             first = client.get("/api/past-papers", headers=headers)
-            assert first.status_code == 200
+            assert first.status_code == 401
             second = client.get("/api/past-papers", headers=headers)
             assert second.status_code == 429
             assert second.headers["access-control-allow-origin"] == "http://localhost:5173"

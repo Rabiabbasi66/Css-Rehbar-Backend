@@ -1,6 +1,8 @@
 import re
 
 from fastapi import APIRouter, Depends, Query, Response
+
+from app.auth.dependencies import get_verified_user
 from app.db import get_database
 from app.services.content_service import list_past_papers, read_past_paper_file
 from app.services.file_storage import FileStorage, get_file_storage
@@ -17,6 +19,7 @@ def _safe_header_filename(value: str, fallback: str) -> str:
 def get_past_papers(
     subject: str = Query(default="All"),
     year: str = Query(default="All"),
+    user: dict = Depends(get_verified_user),
     db=Depends(get_database),
 ) -> dict:
     return {"papers": list_past_papers(db, subject=subject, year=year)}
@@ -26,6 +29,7 @@ def get_past_papers(
 def get_past_paper_file(
     paper_id: str,
     download: bool = Query(default=False),
+    user: dict = Depends(get_verified_user),
     db=Depends(get_database),
     storage: FileStorage = Depends(get_file_storage),
 ) -> Response:

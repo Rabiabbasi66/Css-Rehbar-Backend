@@ -13,7 +13,7 @@ serviceAccountKey.json
 *.p12
 
 # Local data, backups and PDFs (never commit)
-data/
+/data/
 *.pdf
 *.PDF
 

@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -14,7 +15,10 @@ from firebase_admin import auth as firebase_auth  # noqa: E402
 from app import db as db_module  # noqa: E402
 from app.config import get_settings  # noqa: E402
 from app.db import E2E_TEST_DATABASE, get_database  # noqa: E402
+from app.data.subjects import find_subject_by_title  # noqa: E402
+from app.services.content_service import PAST_PAPERS_COLLECTION  # noqa: E402
 from app.services.curriculum_service import seed_curriculum  # noqa: E402
+from app.services.file_storage import create_file_storage  # noqa: E402
 from app.services.firebase_auth import ensure_firebase_app  # noqa: E402
 from scripts.admin_role import change_user_role  # noqa: E402
 
@@ -231,6 +235,81 @@ def seed_test_mcqs():
     }
 
 
+E2E_PAST_PAPER_SPECS = [
+    {
+        "key": "pa-2024",
+        "fileName": "e2e-pakistan-affairs-2024.pdf",
+        "title": "Pakistan Affairs 2024",
+        "subject": "Pakistan Affairs",
+        "year": 2024,
+    },
+    {
+        "key": "econ-2024",
+        "fileName": "e2e-economics-2024.pdf",
+        "title": "Economics 2024",
+        "subject": "Economics",
+        "year": 2024,
+    },
+]
+E2E_PAST_PAPER_PDF = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
+
+
+def seed_past_papers():
+    settings, _ = _safe_test_settings()
+    db = get_database()
+    if db.name != E2E_TEST_DATABASE:
+        raise SystemExit(f"Refusing to modify unexpected database: {db.name}")
+    storage = create_file_storage(settings, db)
+    old_docs = list(
+        db[PAST_PAPERS_COLLECTION].find({"_id": {"$regex": "^e2e-pp-"}})
+    )
+    for doc in old_docs:
+        key = doc.get("storageKey")
+        if key:
+            try:
+                storage.delete(key)
+            except Exception:
+                pass
+    db[PAST_PAPERS_COLLECTION].delete_many({"_id": {"$regex": "^e2e-pp-"}})
+
+    now = datetime.now(timezone.utc)
+    inserted = []
+    for spec in E2E_PAST_PAPER_SPECS:
+        subject_record = find_subject_by_title(spec["subject"])
+        if subject_record is None:
+            raise SystemExit(f"E2E seed subject not found: {spec['subject']}")
+        paper_id = f"e2e-pp-{spec['key']}"
+        storage_key = f"{paper_id}.pdf"
+        pdf_bytes = E2E_PAST_PAPER_PDF + spec["key"].encode("ascii")
+        storage.save(storage_key, pdf_bytes)
+        document = {
+            "_id": paper_id,
+            "id": paper_id,
+            "fileName": spec["fileName"],
+            "title": spec["title"],
+            "subject": subject_record["title"],
+            "year": spec["year"],
+            "paperCode": subject_record["code"],
+            "fileSize": len(pdf_bytes),
+            "mimeType": "application/pdf",
+            "source": "fpsc.gov.pk",
+            "provenance": "official",
+            "sourceUrl": "https://fpsc.gov.pk",
+            "sha256": hashlib.sha256(pdf_bytes).hexdigest(),
+            "storageKey": storage_key,
+            "uploadedAt": now,
+            "uploadedBy": "e2e-test-script",
+        }
+        db[PAST_PAPERS_COLLECTION].insert_one(document)
+        inserted.append(paper_id)
+    return {
+        "database": db.name,
+        "firebaseProject": settings.firebase_project_id,
+        "inserted": len(inserted),
+        "papers": inserted,
+    }
+
+
 def set_user_created_at(email: str, days_ago: int):
     _safe_test_settings()
     cleaned = (email or "").strip().lower()
@@ -274,7 +353,15 @@ def preflight():
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Prepare isolated CSS Rehbar E2E test data.")
     parser.add_argument(
-        "action", choices=["preflight", "reset", "users", "seed-tests", "set-created-at"]
+        "action",
+        choices=[
+            "preflight",
+            "reset",
+            "users",
+            "seed-tests",
+            "seed-past-papers",
+            "set-created-at",
+        ],
     )
     parser.add_argument("--email", default="")
     parser.add_argument("--days-ago", type=int, default=None)
@@ -286,6 +373,8 @@ def main(argv=None):
         payload = reset_database()
     elif args.action == "seed-tests":
         payload = seed_test_mcqs()
+    elif args.action == "seed-past-papers":
+        payload = seed_past_papers()
     elif args.action == "set-created-at":
         payload = set_user_created_at(args.email, args.days_ago)
     else:

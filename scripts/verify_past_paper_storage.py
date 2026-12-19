@@ -25,7 +25,10 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.config import get_settings  # noqa: E402
-from app.services.content_service import PAST_PAPERS_COLLECTION  # noqa: E402
+from app.services.content_service import (  # noqa: E402
+    PAST_PAPERS_COLLECTION,
+    read_past_paper_file,
+)
 from app.services.file_storage import create_file_storage  # noqa: E402
 
 FILES_COLLECTION = "past_paper_files"
@@ -45,16 +48,25 @@ def run(args) -> dict:
         data = doc.get("data")
         total_bytes += len(bytes(data)) if data is not None else 0
 
-    papers = list(db[PAST_PAPERS_COLLECTION].find({}, {"fileName": 1, "fileSize": 1, "storageKey": 1}))
+    papers = list(
+        db[PAST_PAPERS_COLLECTION].find(
+            {}, {"fileName": 1, "fileSize": 1, "storageKey": 1, "title": 1}
+        )
+    )
     declared_bytes = sum(int(p.get("fileSize") or 0) for p in papers)
 
     sample = papers[: args.sample] if args.sample else []
     downloads = []
     for paper in sample:
-        key = paper.get("storageKey")
-        entry = {"fileName": paper.get("fileName"), "storageKey": key}
+        paper_id = str(paper.get("_id"))
+        entry = {
+            "fileName": paper.get("fileName"),
+            "title": paper.get("title"),
+            "paperId": paper_id,
+        }
         try:
-            data = storage.read(key) if key else None
+            # Same code path the GET /api/past-papers/{id}/file endpoint uses.
+            data, _doc = read_past_paper_file(db, storage, paper_id)
         except Exception as exc:
             entry["error"] = str(exc)[:200]
             downloads.append(entry)

@@ -413,6 +413,74 @@ def test_tag_ai_batch_valid_topic(monkeypatch):
     assert doc["topicId"] == "syl-pa-kashmir"
 
 
+def test_tag_ai_batch_retries_once_then_fails(monkeypatch):
+    db = mongomock.MongoClient().db
+    _seed_syllabus_topics(db)
+    _seed_questions(db)
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+
+    attempts = []
+
+    def flaky_batch(**kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise gemini_client.GeminiError("invalid reply")
+        return {item["id"]: kwargs["topics"][0]["id"] for item in kwargs["items"]}
+
+    monkeypatch.setattr(tag_script, "tag_questions_batch", flaky_batch)
+    monkeypatch.setattr(tag_script.time, "sleep", lambda *_: None)
+    fake_settings = SimpleNamespace(
+        gemini_api_key=SimpleNamespace(get_secret_value=lambda: "fake-key"),
+        gemini_model="gemini-test",
+        gemini_daily_call_cap=50,
+        gemini_request_pause_seconds=0,
+    )
+    monkeypatch.setattr(tag_script, "get_settings", lambda: fake_settings)
+    args = SimpleNamespace(
+        dry_run=False, ai=True, retry_failed=False, subject="", limit=0
+    )
+    summary = tag_script.run(args)
+    assert len(attempts) == 2  # one retry
+    assert summary["aiCallsUsed"] == 2  # both attempts count toward the cap
+    assert summary["aiTagged"] == 1
+    doc = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-ai"})
+    assert doc["tagStatus"] == "ai"
+
+
+def test_tag_ai_batch_fails_after_retry(monkeypatch):
+    db = mongomock.MongoClient().db
+    _seed_syllabus_topics(db)
+    _seed_questions(db)
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+
+    attempts = []
+
+    def always_fail(**kwargs):
+        attempts.append(1)
+        raise gemini_client.GeminiError("boom")
+
+    monkeypatch.setattr(tag_script, "tag_questions_batch", always_fail)
+    monkeypatch.setattr(tag_script.time, "sleep", lambda *_: None)
+    fake_settings = SimpleNamespace(
+        gemini_api_key=SimpleNamespace(get_secret_value=lambda: "fake-key"),
+        gemini_model="gemini-test",
+        gemini_daily_call_cap=50,
+        gemini_request_pause_seconds=0,
+    )
+    monkeypatch.setattr(tag_script, "get_settings", lambda: fake_settings)
+    args = SimpleNamespace(
+        dry_run=False, ai=True, retry_failed=False, subject="", limit=0
+    )
+    summary = tag_script.run(args)
+    assert len(attempts) == 2
+    assert summary["aiFailed"] == 1
+    doc = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-ai"})
+    assert doc["tagStatus"] == "ai-failed"
+    assert doc["attempts"] == 1
+
+
 def test_tag_ai_daily_cap(monkeypatch):
     db = mongomock.MongoClient().db
     _seed_syllabus_topics(db)

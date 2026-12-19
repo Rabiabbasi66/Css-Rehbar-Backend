@@ -366,21 +366,33 @@ def run(args) -> dict:
                 }
                 for key, group in batch["groups"].items()
             ]
-            _increment_ai_calls(db, state)
-            summary["aiCallsUsed"] += 1
-            try:
-                results = tag_questions_batch(
-                    api_key=api_key,
-                    model=settings.gemini_model,
-                    subject_title=subject,
-                    topics=allowed,
-                    items=items,
-                )
-            except GeminiError as exc:
-                results = None
-                error_text = str(exc)[:200]
-            else:
-                error_text = ""
+            results = None
+            error_text = ""
+            # An invalid/unusable reply gets exactly one retry (each attempt
+            # counts toward the daily cap), then the batch is marked failed.
+            for attempt in range(2):
+                if cap > 0 and int(state.get("calls") or 0) >= cap:
+                    summary["stoppedByCap"] = True
+                    break
+                _increment_ai_calls(db, state)
+                summary["aiCallsUsed"] += 1
+                try:
+                    results = tag_questions_batch(
+                        api_key=api_key,
+                        model=settings.gemini_model,
+                        subject_title=subject,
+                        topics=allowed,
+                        items=items,
+                    )
+                    error_text = ""
+                    break
+                except GeminiError as exc:
+                    error_text = str(exc)[:200]
+                    results = None
+                    if attempt == 0 and pause > 0:
+                        time.sleep(pause)
+            if results is None and summary["stoppedByCap"]:
+                break
             if pause > 0:
                 time.sleep(pause)
 

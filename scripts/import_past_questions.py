@@ -19,11 +19,32 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+from pymongo.errors import (  # noqa: E402
+    AutoReconnect,
+    ConnectionFailure,
+    NetworkTimeout,
+    NotPrimaryError,
+    ServerSelectionTimeoutError,
+)
+
+# Transient Atlas/network failures (SSL handshake timeouts, dropped
+# connections) are retried per paper; anything else fails immediately.
+TRANSIENT_DB_ERRORS = (
+    AutoReconnect,
+    ConnectionFailure,
+    NetworkTimeout,
+    NotPrimaryError,
+    ServerSelectionTimeoutError,
+)
+IMPORT_MAX_ATTEMPTS = 3
+IMPORT_RETRY_PAUSE_SECONDS = 3
 
 from app.services.content_service import PAST_PAPERS_COLLECTION  # noqa: E402
 from app.services.past_questions import (  # noqa: E402
@@ -82,6 +103,38 @@ def parsed_stats(entries: dict[str, dict]) -> dict:
     return stats
 
 
+def _import_one(db, paper: dict, entry: dict, summary: dict) -> None:
+    """Import (or clear) one paper's questions and update the paper doc."""
+    status = entry.get("parserStatus", "?")
+    paper_id = str(paper.get("_id"))
+    questions = entry.get("questions") or []
+    counts = entry.get("counts") or {}
+    if status == "ok" and questions:
+        docs = [
+            question_document(paper, q, seq=i, parser_version=PARSER_VERSION)
+            for i, q in enumerate(questions, start=1)
+        ]
+        replace_paper_questions(db, paper_id, docs)
+        summary["imported"] += len(docs)
+    else:
+        replace_paper_questions(db, paper_id, [])
+        summary["skippedStatus"][status] = (
+            summary["skippedStatus"].get(status, 0) + 1
+        )
+    db[PAST_PAPERS_COLLECTION].update_one(
+        {"_id": paper.get("_id")},
+        {
+            "$set": {
+                "questionCount": int(counts.get("total") or 0),
+                "parserStatus": status,
+                "parserVersion": PARSER_VERSION,
+                "pipelineParsedAt": utcnow_iso(),
+            }
+        },
+    )
+    summary["updatedPapers"] += 1
+
+
 def run(args) -> dict:
     parsed_dir = Path(args.parsed_dir)
     ensure_dirs()
@@ -113,37 +166,28 @@ def run(args) -> dict:
         if paper is None:
             summary["skippedNoPaper"].append(file_name)
             continue
-        status = entry.get("parserStatus", "?")
-        paper_id = str(paper.get("_id"))
-        questions = entry.get("questions") or []
-        counts = entry.get("counts") or {}
-        try:
-            if status == "ok" and questions:
-                docs = [
-                    question_document(paper, q, seq=i, parser_version=PARSER_VERSION)
-                    for i, q in enumerate(questions, start=1)
-                ]
-                replace_paper_questions(db, paper_id, docs)
-                summary["imported"] += len(docs)
-            else:
-                replace_paper_questions(db, paper_id, [])
-                summary["skippedStatus"][status] = (
-                    summary["skippedStatus"].get(status, 0) + 1
-                )
-            db[PAST_PAPERS_COLLECTION].update_one(
-                {"_id": paper.get("_id")},
+        last_exc: Exception | None = None
+        attempt = 0
+        for attempt in range(1, IMPORT_MAX_ATTEMPTS + 1):
+            try:
+                _import_one(db, paper, entry, summary)
+                last_exc = None
+                break
+            except TRANSIENT_DB_ERRORS as exc:
+                last_exc = exc
+                if attempt < IMPORT_MAX_ATTEMPTS:
+                    time.sleep(IMPORT_RETRY_PAUSE_SECONDS * attempt)
+            except Exception as exc:
+                last_exc = exc
+                break
+        if last_exc is not None:
+            summary["failed"].append(
                 {
-                    "$set": {
-                        "questionCount": int(counts.get("total") or 0),
-                        "parserStatus": status,
-                        "parserVersion": PARSER_VERSION,
-                        "pipelineParsedAt": utcnow_iso(),
-                    }
-                },
+                    "file": file_name,
+                    "error": str(last_exc)[:300],
+                    "attempts": attempt,
+                }
             )
-            summary["updatedPapers"] += 1
-        except Exception as exc:
-            summary["failed"].append({"file": file_name, "error": str(exc)[:300]})
         if index % 25 == 0:
             record_progress(
                 "import-past-questions",

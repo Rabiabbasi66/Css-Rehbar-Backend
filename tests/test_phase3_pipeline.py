@@ -671,6 +671,69 @@ def test_gemini_client_response_parsing(monkeypatch):
     assert "key=test-key" in captured["url"]
 
 
+def test_import_past_questions_retries_transient_db_error(tmp_path, monkeypatch):
+    """A transient Atlas timeout on one paper is retried, not failed."""
+    import importlib
+
+    from pymongo.errors import AutoReconnect
+
+    import_mod = importlib.import_module("scripts.import_past_questions")
+    from app.services.content_service import PAST_PAPERS_COLLECTION
+
+    parsed_dir = tmp_path / "parsed"
+    parsed_dir.mkdir()
+    (parsed_dir / "2024_Test-Paper.json").write_text(
+        json.dumps(
+            {
+                "fileName": "2024_Test-Paper.pdf",
+                "parserStatus": "ok",
+                "canonicalSubject": "Pakistan Affairs",
+                "counts": {"total": 1},
+                "questions": [
+                    {
+                        "number": 1,
+                        "questionType": "descriptive",
+                        "text": "Discuss Kashmir.",
+                        "section": "",
+                        "page": 1,
+                        "marks": 20,
+                        "options": [],
+                        "subparts": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    db = mongomock.MongoClient().db
+    db[PAST_PAPERS_COLLECTION].insert_one(
+        {"_id": "pp-retry", "fileName": "2024_Test-Paper.pdf", "subject": "Pakistan Affairs", "year": 2024}
+    )
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+    monkeypatch.setattr(import_mod.time, "sleep", lambda *_: None)
+
+    real_replace = import_mod.replace_paper_questions
+    calls = {"n": 0}
+
+    def flaky_replace(db_arg, paper_id, docs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise AutoReconnect("SSL handshake timed out")
+        return real_replace(db_arg, paper_id, docs)
+
+    monkeypatch.setattr(import_mod, "replace_paper_questions", flaky_replace)
+
+    args = SimpleNamespace(dry_run=False, parsed_dir=str(parsed_dir))
+    summary = import_mod.run(args)
+    assert calls["n"] == 2  # one transient failure, one retry
+    assert summary["failed"] == []
+    assert summary["imported"] == 1
+    assert summary["status"] == "done"
+    assert db[PAST_QUESTIONS_COLLECTION].count_documents({"paperId": "pp-retry"}) == 1
+
+
 def test_topic_frequency(mongo_db):
     now_docs = [
         {

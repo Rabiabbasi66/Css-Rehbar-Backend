@@ -1,12 +1,15 @@
 """Verify the 229 imported past-paper PDFs are really stored and readable.
 
-Reports:
+Reports, depending on ``STORAGE_BACKEND``:
 
-- ``past_paper_files`` collection size (document count + total bytes)
-- sum of ``fileSize`` on ``past_papers`` docs vs bytes actually stored
-- a download test for ``--sample N`` papers: reads each file back through
-  the same ``FileStorage`` interface the API uses and checks the bytes are
-  a valid PDF of the expected size
+- ``mongodb``: ``past_paper_files`` collection size (document count +
+  total bytes) vs the sum of ``fileSize`` on ``past_papers`` docs;
+- ``local``: files on disk under the storage root — count, bytes and any
+  missing files (``past_paper_files`` stays empty by design).
+
+Both backends then run a download test for ``--sample N`` papers: reads
+each file back through the same ``FileStorage`` interface the API uses
+and checks the bytes are a valid PDF of the expected size.
 
 Run from the project root (uses ``backend/.env`` credentials):
     backend/.venv/Scripts/python.exe backend/scripts/verify_past_paper_storage.py
@@ -24,12 +27,15 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.config import get_settings  # noqa: E402
+from app.config import BACKEND_DIR, get_settings  # noqa: E402
 from app.services.content_service import (  # noqa: E402
     PAST_PAPERS_COLLECTION,
     read_past_paper_file,
 )
-from app.services.file_storage import create_file_storage  # noqa: E402
+from app.services.file_storage import (  # noqa: E402
+    _safe_local_path,
+    create_file_storage,
+)
 
 FILES_COLLECTION = "past_paper_files"
 
@@ -41,19 +47,55 @@ def run(args) -> dict:
     settings = get_settings()
     storage = create_file_storage(settings, db)
 
-    files_collection = db[FILES_COLLECTION]
-    file_count = files_collection.count_documents({})
-    total_bytes = 0
-    for doc in files_collection.find({}, {"data": 1}):
-        data = doc.get("data")
-        total_bytes += len(bytes(data)) if data is not None else 0
-
     papers = list(
         db[PAST_PAPERS_COLLECTION].find(
             {}, {"fileName": 1, "fileSize": 1, "storageKey": 1, "title": 1}
         )
     )
     declared_bytes = sum(int(p.get("fileSize") or 0) for p in papers)
+
+    storage_info: dict = {}
+    if settings.storage_backend == "local":
+        root = Path(settings.storage_local_path)
+        if not root.is_absolute():
+            root = BACKEND_DIR / root
+        local_files = 0
+        local_bytes = 0
+        missing = []
+        for paper in papers:
+            key = paper.get("storageKey") or f"{paper.get('_id')}.pdf"
+            try:
+                path = _safe_local_path(root, key)
+            except Exception:
+                missing.append(paper.get("fileName"))
+                continue
+            if path.is_file():
+                local_files += 1
+                try:
+                    local_bytes += path.stat().st_size
+                except OSError:
+                    pass
+            else:
+                missing.append(paper.get("fileName"))
+        storage_info = {
+            "storageRoot": str(root),
+            "localFiles": local_files,
+            "localBytes": local_bytes,
+            "missingFiles": missing,
+            "bytesMatch": local_bytes == declared_bytes and not missing,
+        }
+    else:
+        files_collection = db[FILES_COLLECTION]
+        file_count = files_collection.count_documents({})
+        total_bytes = 0
+        for doc in files_collection.find({}, {"data": 1}):
+            data = doc.get("data")
+            total_bytes += len(bytes(data)) if data is not None else 0
+        storage_info = {
+            "fileDocs": file_count,
+            "storedBytes": total_bytes,
+            "bytesMatch": total_bytes == declared_bytes,
+        }
 
     sample = papers[: args.sample] if args.sample else []
     downloads = []
@@ -83,9 +125,7 @@ def run(args) -> dict:
         "storageBackend": settings.storage_backend,
         "papers": len(papers),
         "declaredBytes": declared_bytes,
-        "fileDocs": file_count,
-        "storedBytes": total_bytes,
-        "bytesMatch": total_bytes == declared_bytes,
+        **storage_info,
         "sampleDownloads": downloads,
     }
     close_client()

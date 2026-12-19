@@ -1,17 +1,21 @@
-"""Tag ``past_questions`` with syllabus topics (code rules → cache → AI).
+"""Tag ``past_questions`` with official syllabus topics (code → cache → AI).
 
 Order for every untagged question:
 
-1. ``app.data.past_paper_topics.tag_with_code`` — deterministic keyword rules.
+1. ``app.services.syllabus_topics.tag_with_topics`` — deterministic keyword
+   matching against the REAL FPSC syllabus topic titles stored in the
+   ``syllabus_topics`` collection (run ``extract_syllabus.py`` +
+   ``import_syllabus.py`` first).
 2. ``topic_tag_cache`` collection — previously seen (subject + text) pairs,
    including earlier AI answers, so repeats never cost another API call.
-3. Gemini API (only with ``--ai`` and a configured ``GEMINI_API_KEY``), with
-   ``GEMINI_REQUEST_PAUSE_SECONDS`` between calls and a daily cap of
-   ``GEMINI_DAILY_CALL_CAP`` tracked in the ``pipeline_state`` collection.
+3. Gemini API (only with ``--ai`` and a configured ``GEMINI_API_KEY``), in
+   batches of ``AI_BATCH_SIZE`` questions per call, compulsory subjects
+   first, with ``GEMINI_REQUEST_PAUSE_SECONDS`` between calls and a daily
+   cap of ``GEMINI_DAILY_CALL_CAP`` tracked in ``pipeline_state``.
 
 ``--dry-run`` is read-only: it prints how many questions need AI tagging,
-how many unique API calls that means, and how many days the daily cap needs.
-Run it before the real job.
+how many API calls (batches) that means, and how many days the daily cap
+needs. Run it before the real job.
 
 Resumable: every question is updated independently; re-running continues
 where the last run stopped. ``--limit`` and ``--subject`` narrow the batch.
@@ -36,12 +40,12 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.config import get_settings  # noqa: E402
-from app.data.past_paper_topics import (  # noqa: E402
-    list_topics,
-    tag_with_code,
-    topic_id_for,
+from app.services.gemini_client import GeminiError, tag_questions_batch  # noqa: E402
+from app.services.syllabus_topics import (  # noqa: E402
+    SYLLABUS_TOPICS_COLLECTION,
+    tag_with_topics,
+    topics_for_subject,
 )
-from app.services.gemini_client import GeminiError, tag_question_topic  # noqa: E402
 from app.services.past_questions import (  # noqa: E402
     PIPELINE_STATE_COLLECTION,
     PAST_QUESTIONS_COLLECTION,
@@ -61,6 +65,9 @@ from scripts.pipeline_lib import job_finished, record_progress  # noqa: E402
 
 AI_STATE_ID = "ai-tagging"
 MAX_AI_ATTEMPTS = 3
+AI_BATCH_SIZE = 20
+
+_GROUP_ORDER = {"compulsory": 0, "optional": 1, "": 2}
 
 
 def cache_key(subject: str, text: str, options: list[str]) -> str:
@@ -111,7 +118,15 @@ def _db_size(db) -> dict:
         return {}
 
 
-def collect_work(db, args) -> dict:
+def load_syllabus_topics(db) -> list[dict]:
+    """All official syllabus topic docs (kind == "topic")."""
+    try:
+        return list(db[SYLLABUS_TOPICS_COLLECTION].find({"kind": "topic"}))
+    except Exception:
+        return []
+
+
+def collect_work(db, args, syllabus_topics: list[dict]) -> dict:
     """Read-only pass: classify every candidate question."""
     query = {"tagStatus": {"$in": [TAG_STATUS_UNTAGGED, TAG_STATUS_AI_PENDING]}}
     if args.retry_failed:
@@ -121,6 +136,7 @@ def collect_work(db, args) -> dict:
     projection = {
         "_id": 1,
         "subject": 1,
+        "subjectGroup": 1,
         "text": 1,
         "options": 1,
         "tagStatus": 1,
@@ -131,19 +147,32 @@ def collect_work(db, args) -> dict:
         docs = docs[: args.limit]
 
     code_ops = []
+    code_by_subject: dict[str, int] = {}
     ai_candidates = []  # (doc, cache_key)
     for doc in docs:
         attempts = int(doc.get("attempts") or 0)
         if doc.get("tagStatus") == TAG_STATUS_AI_FAILED and attempts >= MAX_AI_ATTEMPTS:
             continue
-        result = tag_with_code(doc.get("subject") or "", doc.get("text") or "", doc.get("options") or [])
+        result = tag_with_topics(
+            doc.get("subject") or "",
+            doc.get("text") or "",
+            doc.get("options") or [],
+            syllabus_topics,
+        )
         if result is not None:
             code_ops.append(
                 (
                     {"_id": doc["_id"]},
-                    _tag_update(TAG_STATUS_CODE, TAG_SOURCE_CODE, result.topic_id, result.topic_title),
+                    _tag_update(
+                        TAG_STATUS_CODE,
+                        TAG_SOURCE_CODE,
+                        result["topicId"],
+                        result["topicTitle"],
+                    ),
                 )
             )
+            subject = doc.get("subject") or ""
+            code_by_subject[subject] = code_by_subject.get(subject, 0) + 1
         else:
             ai_candidates.append(
                 (doc, cache_key(doc.get("subject") or "", doc.get("text") or "", doc.get("options") or []))
@@ -182,10 +211,51 @@ def collect_work(db, args) -> dict:
     return {
         "docs": docs,
         "code_ops": code_ops,
+        "code_by_subject": code_by_subject,
         "cache_ops": cache_ops,
         "ai_needed": ai_needed,
         "unique_ai_keys": len(seen_keys),
     }
+
+
+def plan_ai_batches(ai_needed: list[tuple[dict, str]], batch_size: int = AI_BATCH_SIZE) -> list[dict]:
+    """Group questions into per-subject AI batches (compulsory first).
+
+    Questions sharing a cache key are grouped so one API item covers all of
+    them. Returns ``[{"subject", "subjectGroup", "keys": [key, ...],
+    "groups": {key: {"docs": [...], "sample": doc}}}]`` chunked to
+    ``batch_size`` keys per batch.
+    """
+    # key -> {"docs": [doc,...], "sample": doc}
+    key_groups: dict[str, dict] = {}
+    for doc, key in ai_needed:
+        group = key_groups.setdefault(key, {"docs": [], "sample": doc})
+        group["docs"].append(doc)
+
+    by_subject: dict[tuple[str, str], list[str]] = {}
+    for key, group in key_groups.items():
+        doc = group["sample"]
+        subject = doc.get("subject") or ""
+        gname = doc.get("subjectGroup") or ("compulsory" if subject else "")
+        by_subject.setdefault((gname, subject), []).append(key)
+
+    batches: list[dict] = []
+    ordered = sorted(
+        by_subject.items(),
+        key=lambda kv: (_GROUP_ORDER.get(kv[0][0], 2), kv[0][1]),
+    )
+    for (gname, subject), keys in ordered:
+        for start in range(0, len(keys), batch_size):
+            chunk = keys[start : start + batch_size]
+            batches.append(
+                {
+                    "subject": subject,
+                    "subjectGroup": gname,
+                    "keys": chunk,
+                    "groups": {k: key_groups[k] for k in chunk},
+                }
+            )
+    return batches
 
 
 def apply_bulk_ops(db, ops, job: str = "tag-past-questions") -> int:
@@ -217,26 +287,33 @@ def run(args) -> dict:
 
     settings = get_settings()
     db = get_database()
-    work = collect_work(db, args)
+    syllabus_topics = load_syllabus_topics(db)
+    work = collect_work(db, args, syllabus_topics)
+    batches = plan_ai_batches(work["ai_needed"])
+    cap = settings.gemini_daily_call_cap
     summary = {
         "dryRun": bool(args.dry_run),
         "aiEnabled": bool(args.ai),
         "geminiConfigured": bool(settings.gemini_api_key.get_secret_value().strip()),
-        "dailyCap": settings.gemini_daily_call_cap,
+        "dailyCap": cap,
+        "syllabusTopics": len(syllabus_topics),
         "candidates": len(work["docs"]),
         "codeTagged": len(work["code_ops"]),
+        "codeTaggedBySubject": work["code_by_subject"],
         "cacheHits": len(work["cache_ops"]),
         "aiNeededQuestions": len(work["ai_needed"]),
-        "aiCallsNeeded": work["unique_ai_keys"],
+        "aiCallsNeeded": len(batches),
+        "aiBatchesNeeded": len(batches),
+        "batchSize": AI_BATCH_SIZE,
         "aiCallsUsed": 0,
         "aiTagged": 0,
         "aiFailed": 0,
+        "aiInvalid": 0,
         "stoppedByCap": False,
     }
 
     if args.dry_run:
-        cap = settings.gemini_daily_call_cap
-        calls = work["unique_ai_keys"]
+        calls = len(batches)
         if cap > 0:
             summary["daysNeeded"] = -(-calls // cap) if calls else 0
         else:
@@ -249,113 +326,164 @@ def run(args) -> dict:
     applied = apply_bulk_ops(db, work["code_ops"] + work["cache_ops"])
     summary["written"] = applied
 
-    # Pass 3: AI tagging for the remainder.
-    ai_items = work["ai_needed"]
-    if args.ai and settings.gemini_api_key.get_secret_value().strip() and ai_items:
+    # Pass 3: AI tagging for the remainder, batched per subject.
+    if (
+        args.ai
+        and settings.gemini_api_key.get_secret_value().strip()
+        and batches
+        and syllabus_topics
+    ):
         api_key = settings.gemini_api_key.get_secret_value()
         state = _ai_state(db)
-        cap = settings.gemini_daily_call_cap
         pause = settings.gemini_request_pause_seconds
-        topics_cache: dict[str, list[dict]] = {}
         cache_collection = db[TOPIC_TAG_CACHE_COLLECTION]
         questions = db[PAST_QUESTIONS_COLLECTION]
+        topics_by_id = {
+            (t.get("_id") or t.get("id")): t for t in syllabus_topics
+        }
 
-        # Group by cache key so duplicates share one API call.
-        by_key: dict[str, list[dict]] = {}
-        for doc, key in ai_items:
-            by_key.setdefault(key, []).append(doc)
-
-        for key, group in by_key.items():
+        for batch in batches:
             # cap <= 0 means AI tagging is disabled for the day.
             if cap <= 0 or int(state.get("calls") or 0) >= cap:
                 summary["stoppedByCap"] = True
                 break
-            sample = group[0]
-            subject = sample.get("subject") or ""
-            if subject not in topics_cache:
-                topics_cache[subject] = [
-                    {"slug": t["slug"], "title": t["title"], "id": t["id"]}
-                    for t in list_topics(subject)
-                ]
-            topics = topics_cache[subject]
+            subject = batch["subject"]
+            allowed = [
+                {
+                    "id": t.get("_id") or t.get("id"),
+                    "title": t.get("title") or "",
+                    "paper": t.get("paper") or "",
+                }
+                for t in topics_for_subject(syllabus_topics, subject)
+            ]
+            if not allowed:
+                continue
+            items = [
+                {
+                    "id": key,
+                    "text": (group["sample"].get("text") or "")[:1500],
+                    "options": group["sample"].get("options") or [],
+                }
+                for key, group in batch["groups"].items()
+            ]
             _increment_ai_calls(db, state)
             summary["aiCallsUsed"] += 1
             try:
-                slug = tag_question_topic(
+                results = tag_questions_batch(
                     api_key=api_key,
                     model=settings.gemini_model,
                     subject_title=subject,
-                    topics=topics,
-                    question_text=sample.get("text") or "",
-                    options=sample.get("options") or [],
+                    topics=allowed,
+                    items=items,
                 )
             except GeminiError as exc:
-                slug = None
+                results = None
                 error_text = str(exc)[:200]
             else:
                 error_text = ""
             if pause > 0:
                 time.sleep(pause)
 
-            if slug:
-                topic = next((t for t in topics if t["slug"] == slug), None)
-                topic_id = topic["id"] if topic else topic_id_for(subject, slug)
-                topic_title = topic["title"] if topic else slug
-                try:
-                    cache_collection.update_one(
-                        {"_id": key},
-                        {
-                            "$set": {
-                                "topicId": topic_id,
-                                "topicTitle": topic_title,
-                                "topicSlug": slug,
-                                "tagSource": TAG_SOURCE_AI,
-                                "model": settings.gemini_model,
-                                "createdAt": utcnow(),
-                            }
-                        },
-                        upsert=True,
-                    )
-                except Exception:
-                    pass
-                for doc in group:
-                    questions.update_one(
-                        {"_id": doc["_id"]},
-                        _tag_update(
-                            TAG_STATUS_AI,
-                            TAG_SOURCE_AI,
-                            topic_id,
-                            topic_title,
-                            tagModel=settings.gemini_model,
-                        ),
-                    )
-                    summary["aiTagged"] += 1
-            else:
-                reason = error_text or "model returned no topic"
-                for doc in group:
-                    questions.update_one(
-                        {"_id": doc["_id"]},
-                        {
-                            "$set": {
-                                "tagStatus": TAG_STATUS_AI_FAILED,
-                                "tagError": reason,
-                                "taggedAt": utcnow(),
-                                "updatedAt": utcnow(),
+            if results is None:
+                for group in batch["groups"].values():
+                    for doc in group["docs"]:
+                        questions.update_one(
+                            {"_id": doc["_id"]},
+                            {
+                                "$set": {
+                                    "tagStatus": TAG_STATUS_AI_FAILED,
+                                    "tagError": error_text or "batch call failed",
+                                    "taggedAt": utcnow(),
+                                    "updatedAt": utcnow(),
+                                },
+                                "$inc": {"attempts": 1},
                             },
-                            "$inc": {"attempts": 1},
-                        },
-                    )
-                    summary["aiFailed"] += 1
+                        )
+                        summary["aiFailed"] += 1
+                continue
+
+            allowed_ids = {t["id"] for t in allowed}
+            for item in items:
+                key = item["id"]
+                topic_id = results.get(key)
+                group_docs = batch["groups"][key]["docs"]
+                # Defence in depth: a topic outside the subject's list is
+                # untagged even if a client bug let it through.
+                if topic_id and topic_id not in allowed_ids:
+                    topic_id = None
+                if topic_id:
+                    topic = topics_by_id.get(topic_id) or {}
+                    topic_title = topic.get("title") or ""
+                    try:
+                        cache_collection.update_one(
+                            {"_id": key},
+                            {
+                                "$set": {
+                                    "topicId": topic_id,
+                                    "topicTitle": topic_title,
+                                    "tagSource": TAG_SOURCE_AI,
+                                    "model": settings.gemini_model,
+                                    "createdAt": utcnow(),
+                                }
+                            },
+                            upsert=True,
+                        )
+                    except Exception:
+                        pass
+                    for doc in group_docs:
+                        questions.update_one(
+                            {"_id": doc["_id"]},
+                            _tag_update(
+                                TAG_STATUS_AI,
+                                TAG_SOURCE_AI,
+                                topic_id,
+                                topic_title,
+                                tagModel=settings.gemini_model,
+                            ),
+                        )
+                        summary["aiTagged"] += 1
+                else:
+                    # Model returned null or a topic outside the allowed
+                    # list: the question stays untagged. A negative cache
+                    # entry keeps later runs from spending another call.
+                    summary["aiInvalid"] += len(group_docs)
+                    try:
+                        cache_collection.update_one(
+                            {"_id": key},
+                            {
+                                "$set": {
+                                    "topicId": None,
+                                    "topicTitle": None,
+                                    "tagSource": TAG_SOURCE_AI,
+                                    "model": settings.gemini_model,
+                                    "negative": True,
+                                    "createdAt": utcnow(),
+                                }
+                            },
+                            upsert=True,
+                        )
+                    except Exception:
+                        pass
+                    for doc in group_docs:
+                        questions.update_one(
+                            {"_id": doc["_id"]},
+                            _tag_update(
+                                TAG_STATUS_AI_CACHE,
+                                TAG_SOURCE_AI_CACHE,
+                                None,
+                                None,
+                            ),
+                        )
             if summary["aiCallsUsed"] % 20 == 0:
                 record_progress(
                     "tag-past-questions",
                     status="running",
-                    progress=f"{summary['aiCallsUsed']} AI calls used",
+                    progress=f"{summary['aiCallsUsed']} AI batch calls used",
                 )
-    elif ai_items:
+    elif batches:
         # Mark leftovers so the queue state is explicit.
         questions = db[PAST_QUESTIONS_COLLECTION]
-        for index, (doc, _) in enumerate(ai_items, start=1):
+        for index, (doc, _) in enumerate(work["ai_needed"], start=1):
             questions.update_one(
                 {"_id": doc["_id"]},
                 {
@@ -369,7 +497,7 @@ def run(args) -> dict:
                 record_progress(
                     "tag-past-questions",
                     status="running",
-                    progress=f"{index}/{len(ai_items)} queued for AI tagging",
+                    progress=f"{index}/{len(work['ai_needed'])} queued for AI tagging",
                 )
 
     summary["dbSize"] = _db_size(db)
@@ -380,7 +508,7 @@ def run(args) -> dict:
         progress=(
             f"code={summary['codeTagged']} cache={summary['cacheHits']} "
             f"ai={summary['aiTagged']} failed={summary['aiFailed']} "
-            f"pending={len(work['ai_needed']) - summary['aiTagged'] - summary['aiFailed']}"
+            f"pending={len(work['ai_needed']) - summary['aiTagged'] - summary['aiFailed'] - summary['aiInvalid']}"
         ),
         aiCallsUsed=summary["aiCallsUsed"],
     )

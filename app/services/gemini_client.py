@@ -107,3 +107,125 @@ def tag_question_topic(
     slug = str(slug).strip()
     valid = {t["slug"] for t in topics}
     return slug if slug in valid else None
+
+
+def _build_batch_prompt(
+    subject_title: str, topics: list[dict], items: list[dict]
+) -> str:
+    topic_lines = "\n".join(
+        f'- id "{t["id"]}": {t.get("paper", "")} — {t["title"]}' for t in topics
+    )
+    question_blocks = []
+    for item in items:
+        options = item.get("options") or []
+        option_text = ""
+        if options:
+            option_text = "\nOptions: " + " | ".join(str(o) for o in options)
+        question_blocks.append(
+            f'[{item["id"]}]\n{(item.get("text") or "")[:1500]}{option_text}'
+        )
+    return (
+        "You are tagging CSS exam questions with syllabus topics.\n"
+        f"Subject: {subject_title}\n"
+        "Allowed topics:\n"
+        f"{topic_lines}\n\n"
+        "Questions:\n" + "\n\n".join(question_blocks) + "\n\n"
+        "Reply with a JSON array only. One object per question, same order:\n"
+        '[{"id": "<question id>", "topic_id": "<topic id or null>"}]\n'
+        "Use null when no topic fits. Never invent topic ids."
+    )
+
+
+def tag_questions_batch(
+    *,
+    api_key: str,
+    model: str,
+    subject_title: str,
+    topics: list[dict],
+    items: list[dict],
+    timeout: int = 90,
+) -> dict[str, str | None]:
+    """Tag up to ~20 questions in ONE Gemini call.
+
+    ``items`` are ``{"id", "text", "options"}`` dicts; ``topics`` are
+    ``{"id", "title", "paper"}`` dicts. Returns ``{item_id: topic_id | None}``
+    covering every requested id — ids the model skipped map to ``None``.
+
+    Strict validation: a ``topic_id`` outside the subject's allowed list is
+    treated as ``None`` (untagged). Raises :class:`GeminiError` on transport
+    or API failures.
+    """
+    if not api_key:
+        raise GeminiError("Gemini API key is not configured.")
+    if not topics or not items:
+        return {item["id"]: None for item in items}
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "text": _build_batch_prompt(
+                            subject_title, topics, items
+                        )
+                    }
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0,
+            "responseMimeType": "application/json",
+        },
+    }
+    url = ENDPOINT.format(model=model) + "?key=" + urllib.parse.quote(api_key)
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        raise GeminiError(f"Gemini HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise GeminiError(f"Gemini request failed: {type(exc).__name__}") from exc
+    except json.JSONDecodeError as exc:
+        raise GeminiError("Gemini returned invalid JSON envelope.") from exc
+
+    try:
+        text = body["candidates"][0]["content"]["parts"][0]["text"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise GeminiError("Gemini response had no text content.") from exc
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise GeminiError("Gemini reply was not valid JSON.") from exc
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+    if not isinstance(parsed, list):
+        raise GeminiError("Gemini reply was not a JSON array.")
+
+    allowed_ids = {item["id"] for item in items}
+    allowed_topics = {t["id"] for t in topics}
+    result: dict[str, str | None] = {item_id: None for item_id in allowed_ids}
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            continue
+        item_id = str(entry.get("id") or "")
+        topic_id = entry.get("topic_id")
+        if item_id not in allowed_ids:
+            continue
+        if topic_id is None:
+            result[item_id] = None
+            continue
+        topic_id = str(topic_id).strip()
+        # Strict validation: anything outside the subject's topic list is
+        # treated as "untagged" rather than guessed.
+        result[item_id] = topic_id if topic_id in allowed_topics else None
+    return result

@@ -11,7 +11,6 @@ from types import SimpleNamespace
 import mongomock
 import pytest
 
-from app.data.past_paper_topics import list_topics, tag_with_code
 from app.services import gemini_client
 from app.services.past_paper_extraction import extract_pdf_document, render_text_file
 from app.services.past_paper_parser import parse_paper
@@ -23,6 +22,7 @@ from app.services.past_questions import (
     subject_group,
     topic_frequency,
 )
+from app.services.syllabus_topics import SYLLABUS_TOPICS_COLLECTION
 from scripts import parse_past_papers as parse_script
 from scripts import tag_past_questions as tag_script
 
@@ -206,15 +206,66 @@ def test_subject_group():
     assert subject_group("Economics") == "optional"
 
 
-def test_tag_with_code_and_topics():
-    result = tag_with_code(
+def _seed_syllabus_topics(db):
+    """Minimal official-style syllabus topics for Pakistan Affairs."""
+    db[SYLLABUS_TOPICS_COLLECTION].insert_many(
+        [
+            {
+                "_id": "syl-pa-kashmir",
+                "kind": "topic",
+                "subject": "Pakistan Affairs",
+                "title": "Kashmir Dispute & Foreign Policy",
+                "text": "Pakistan and India Relations Since 1947. The Kashmir Issue.",
+                "keywords": ["kashmir", "dispute", "foreign", "policy", "india", "relations"],
+                "paper": "PAKISTAN AFFAIRS",
+                "status": "draft",
+            },
+            {
+                "_id": "syl-pa-ideology",
+                "kind": "topic",
+                "subject": "Pakistan Affairs",
+                "title": "Ideology of Pakistan",
+                "text": "Ideology of Pakistan in the light of speeches of Allama Iqbal.",
+                "keywords": ["ideology", "pakistan", "iqbal", "jinnah", "speeches"],
+                "paper": "PAKISTAN AFFAIRS",
+                "status": "draft",
+            },
+            {
+                "_id": "syl-pa-economy",
+                "kind": "topic",
+                "subject": "Pakistan Affairs",
+                "title": "Economic Challenges in Pakistan",
+                "text": "Economic Conditions, budgets and sectors of economy.",
+                "keywords": ["economic", "economy", "budget", "imf", "sectors"],
+                "paper": "PAKISTAN AFFAIRS",
+                "status": "draft",
+            },
+        ]
+    )
+
+
+def test_tag_with_syllabus_topics():
+    from app.services.syllabus_topics import tag_with_topics
+
+    topics = [
+        {
+            "_id": "syl-pa-kashmir",
+            "subject": "Pakistan Affairs",
+            "title": "Kashmir Dispute & Foreign Policy",
+            "text": "The Kashmir Issue.",
+            "keywords": ["kashmir", "dispute", "foreign", "policy"],
+        }
+    ]
+    result = tag_with_topics(
         "Pakistan Affairs",
         "Discuss the Kashmir dispute and foreign policy towards India.",
+        None,
+        topics,
     )
     assert result is not None
-    assert result.topic_id.startswith("pakistan-affairs:")
-    topics = list_topics("Pakistan Affairs")
-    assert any(t["id"] == result.topic_id for t in topics)
+    assert result["topicId"] == "syl-pa-kashmir"
+    assert tag_with_topics("Pakistan Affairs", "xyzzy quux blorp", None, topics) is None
+    assert tag_with_topics("Economics", "Kashmir dispute foreign policy", None, topics) is None
 
 
 def _seed_questions(db):
@@ -246,6 +297,7 @@ def _seed_questions(db):
 
 def test_tag_dry_run_counts(monkeypatch):
     db = mongomock.MongoClient().db
+    _seed_syllabus_topics(db)
     _seed_questions(db)
     monkeypatch.setattr("app.db.get_database", lambda: db)
     monkeypatch.setattr("app.db.close_client", lambda: None)
@@ -255,6 +307,8 @@ def test_tag_dry_run_counts(monkeypatch):
     summary = tag_script.run(args)
     assert summary["candidates"] == 2
     assert summary["codeTagged"] == 1
+    assert summary["codeTaggedBySubject"] == {"Pakistan Affairs": 1}
+    assert summary["aiBatchesNeeded"] == 1
     assert summary["aiCallsNeeded"] == 1
     assert summary["aiTagged"] == 0
     # Dry run must not write.
@@ -267,6 +321,7 @@ def test_tag_dry_run_counts(monkeypatch):
 
 def test_tag_run_code_and_pending(monkeypatch):
     db = mongomock.MongoClient().db
+    _seed_syllabus_topics(db)
     _seed_questions(db)
     monkeypatch.setattr("app.db.get_database", lambda: db)
     monkeypatch.setattr("app.db.close_client", lambda: None)
@@ -278,26 +333,30 @@ def test_tag_run_code_and_pending(monkeypatch):
     assert summary["aiNeededQuestions"] == 1
     doc = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-code"})
     assert doc["tagStatus"] == "code"
-    assert doc["topicId"].startswith("pakistan-affairs:")
+    assert doc["topicId"] == "syl-pa-kashmir"
     pending = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-ai"})
     assert pending["tagStatus"] == "ai-pending"
 
 
-def test_tag_ai_path_with_fake_client(monkeypatch):
+def test_tag_ai_batch_path_with_fake_client(monkeypatch):
     db = mongomock.MongoClient().db
+    _seed_syllabus_topics(db)
     _seed_questions(db)
     monkeypatch.setattr("app.db.get_database", lambda: db)
     monkeypatch.setattr("app.db.close_client", lambda: None)
 
     calls = []
 
-    def fake_tag(**kwargs):
+    def fake_batch(**kwargs):
         calls.append(kwargs)
-        return "foreign-policy-kashmir" if False else next(
-            t["slug"] for t in kwargs["topics"] if "foreign" in t["slug"]
-        )
+        # Return the first allowed topic for every item; also include one
+        # bogus id to prove strict validation drops it.
+        first = kwargs["topics"][0]["id"]
+        result = {item["id"]: first for item in kwargs["items"]}
+        result[kwargs["items"][0]["id"]] = "not-a-real-topic"
+        return result
 
-    monkeypatch.setattr(tag_script, "tag_question_topic", fake_tag)
+    monkeypatch.setattr(tag_script, "tag_questions_batch", fake_batch)
     monkeypatch.setattr(tag_script.time, "sleep", lambda *_: None)
     fake_settings = SimpleNamespace(
         gemini_api_key=SimpleNamespace(get_secret_value=lambda: "fake-key"),
@@ -312,26 +371,59 @@ def test_tag_ai_path_with_fake_client(monkeypatch):
     )
     summary = tag_script.run(args)
     assert summary["aiCallsUsed"] == 1
-    assert summary["aiTagged"] == 1
+    assert summary["aiBatchesNeeded"] == 1
     assert len(calls) == 1
+    assert len(calls[0]["items"]) == 1  # one unique question per batch
     doc = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-ai"})
-    assert doc["tagStatus"] == "ai"
-    assert doc["tagSource"] == "ai"
-    assert doc["topicId"].startswith("pakistan-affairs:")
-    # Cache was populated; a second identical question would hit it.
+    # The fake returned an invalid topic id -> question stays untagged
+    # (ai-cache with null topic) instead of being force-tagged.
+    assert doc["tagStatus"] == "ai-cache"
+    assert doc["topicId"] is None
+    assert summary["aiInvalid"] == 1
     assert db[TOPIC_TAG_CACHE_COLLECTION].count_documents({}) == 1
 
 
-def test_tag_ai_daily_cap(monkeypatch):
+def test_tag_ai_batch_valid_topic(monkeypatch):
     db = mongomock.MongoClient().db
+    _seed_syllabus_topics(db)
     _seed_questions(db)
     monkeypatch.setattr("app.db.get_database", lambda: db)
     monkeypatch.setattr("app.db.close_client", lambda: None)
 
-    def fake_tag(**kwargs):
+    def fake_batch(**kwargs):
+        return {item["id"]: kwargs["topics"][0]["id"] for item in kwargs["items"]}
+
+    monkeypatch.setattr(tag_script, "tag_questions_batch", fake_batch)
+    monkeypatch.setattr(tag_script.time, "sleep", lambda *_: None)
+    fake_settings = SimpleNamespace(
+        gemini_api_key=SimpleNamespace(get_secret_value=lambda: "fake-key"),
+        gemini_model="gemini-test",
+        gemini_daily_call_cap=50,
+        gemini_request_pause_seconds=0,
+    )
+    monkeypatch.setattr(tag_script, "get_settings", lambda: fake_settings)
+
+    args = SimpleNamespace(
+        dry_run=False, ai=True, retry_failed=False, subject="", limit=0
+    )
+    summary = tag_script.run(args)
+    assert summary["aiTagged"] == 1
+    doc = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-ai"})
+    assert doc["tagStatus"] == "ai"
+    assert doc["topicId"] == "syl-pa-kashmir"
+
+
+def test_tag_ai_daily_cap(monkeypatch):
+    db = mongomock.MongoClient().db
+    _seed_syllabus_topics(db)
+    _seed_questions(db)
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+
+    def fake_batch(**kwargs):
         raise gemini_client.GeminiError("boom")
 
-    monkeypatch.setattr(tag_script, "tag_question_topic", fake_tag)
+    monkeypatch.setattr(tag_script, "tag_questions_batch", fake_batch)
     monkeypatch.setattr(tag_script.time, "sleep", lambda *_: None)
     fake_settings = SimpleNamespace(
         gemini_api_key=SimpleNamespace(get_secret_value=lambda: "fake-key"),

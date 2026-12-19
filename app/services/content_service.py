@@ -467,7 +467,12 @@ def list_pending_mcqs(db) -> list[dict]:
 def list_approved_mcqs(db) -> list[dict]:
     try:
         documents = list(
-            db[MCQS_COLLECTION].find({"status": "approved"}).sort(
+            db[MCQS_COLLECTION].find(
+                # Defence in depth: questions explicitly marked as having no
+                # answer (e.g. unkeyed past-paper MCQs) must never enter a
+                # mock or Grand test, even if their status is "approved".
+                {"status": "approved", "answerStatus": {"$ne": "no_answer"}}
+            ).sort(
                 [("createdAt", 1), ("_id", 1)]
             )
         )

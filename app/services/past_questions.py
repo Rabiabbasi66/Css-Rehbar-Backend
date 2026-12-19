@@ -64,6 +64,12 @@ def question_document(
         "seq": seq,
         "number": parsed_question.get("number"),
         "questionType": parsed_question.get("questionType") or "descriptive",
+        # FPSC publishes questions only — MCQs never carry an answer key.
+        "answerStatus": (
+            "no_answer"
+            if (parsed_question.get("questionType") or "") == "mcq"
+            else "not_applicable"
+        ),
         "section": parsed_question.get("section") or "",
         "page": parsed_question.get("page"),
         "marks": parsed_question.get("marks"),
@@ -83,9 +89,36 @@ def question_document(
     }
 
 
+_TAG_FIELDS = (
+    "tagStatus",
+    "tagSource",
+    "topicId",
+    "topicTitle",
+    "taggedAt",
+    "tagModel",
+    "tagError",
+    "attempts",
+)
+
+
 def replace_paper_questions(db, paper_id: str, documents: list[dict]) -> int:
-    """Idempotent per-paper replace: delete old docs, insert new ones."""
+    """Idempotent per-paper replace: delete old docs, insert new ones.
+
+    Tagging progress is preserved: ``_id`` values are deterministic
+    (``paperId#seq``), so tag fields from existing documents are copied onto
+    the replacements before the swap.
+    """
     collection = db[PAST_QUESTIONS_COLLECTION]
+    existing = {
+        doc["_id"]: doc
+        for doc in collection.find({"paperId": paper_id}, {field: 1 for field in _TAG_FIELDS})
+    }
+    for doc in documents:
+        old = existing.get(doc["_id"])
+        if old:
+            for field in _TAG_FIELDS:
+                if field in old:
+                    doc[field] = old[field]
     collection.delete_many({"paperId": paper_id})
     if documents:
         collection.insert_many(documents)

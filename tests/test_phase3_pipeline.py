@@ -264,8 +264,73 @@ def test_tag_with_syllabus_topics():
     )
     assert result is not None
     assert result["topicId"] == "syl-pa-kashmir"
+    assert result["confidence"] is not None
+    assert result["matchedTerms"]
+    assert result["ambiguous"] is False
     assert tag_with_topics("Pakistan Affairs", "xyzzy quux blorp", None, topics) is None
     assert tag_with_topics("Economics", "Kashmir dispute foreign policy", None, topics) is None
+
+
+def test_tag_with_topics_ambiguous_two_areas():
+    from app.services.syllabus_topics import tag_with_topics
+
+    # Two syllabus topics whose keywords match the question almost equally.
+    topics = [
+        {
+            "_id": "syl-a",
+            "subject": "Pakistan Affairs",
+            "title": "Kashmir Dispute & Foreign Policy",
+            "text": "The Kashmir Issue.",
+            "keywords": ["kashmir", "dispute", "foreign", "policy", "india"],
+        },
+        {
+            "_id": "syl-b",
+            "subject": "Pakistan Affairs",
+            "title": "India Pakistan Relations",
+            "text": "Bilateral relations and conflicts.",
+            "keywords": ["kashmir", "dispute", "foreign", "policy", "india"],
+        },
+    ]
+    result = tag_with_topics(
+        "Pakistan Affairs",
+        "Discuss the Kashmir dispute and foreign policy with India.",
+        None,
+        topics,
+    )
+    assert result is not None
+    assert result["ambiguous"] is True
+    assert result["ambiguousTopicId"] in {"syl-a", "syl-b"}
+    assert result["topicId"] in {"syl-a", "syl-b"}
+
+
+def test_tag_with_topics_runner_up_weak_not_ambiguous():
+    from app.services.syllabus_topics import tag_with_topics
+
+    topics = [
+        {
+            "_id": "syl-a",
+            "subject": "Pakistan Affairs",
+            "title": "Kashmir Dispute & Foreign Policy",
+            "text": "The Kashmir Issue.",
+            "keywords": ["kashmir", "dispute", "foreign", "policy", "india"],
+        },
+        {
+            "_id": "syl-b",
+            "subject": "Pakistan Affairs",
+            "title": "Economic Challenges",
+            "text": "Budgets and sectors.",
+            "keywords": ["economic", "budget", "imf", "sectors"],
+        },
+    ]
+    result = tag_with_topics(
+        "Pakistan Affairs",
+        "Discuss the Kashmir dispute and foreign policy with India.",
+        None,
+        topics,
+    )
+    assert result is not None
+    assert result["ambiguous"] is False
+    assert result["topicId"] == "syl-a"
 
 
 def _seed_questions(db):
@@ -334,8 +399,63 @@ def test_tag_run_code_and_pending(monkeypatch):
     doc = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-code"})
     assert doc["tagStatus"] == "code"
     assert doc["topicId"] == "syl-pa-kashmir"
+    assert doc["tagSource"] == "code"
+    assert isinstance(doc["tagConfidence"], float)
+    assert doc["tagMatchedTerms"]
     pending = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-ai"})
     assert pending["tagStatus"] == "ai-pending"
+
+
+def test_tag_ambiguous_question_goes_to_ai_queue(monkeypatch):
+    db = mongomock.MongoClient().db
+    db[SYLLABUS_TOPICS_COLLECTION].insert_many(
+        [
+            {
+                "_id": "syl-amb-a",
+                "kind": "topic",
+                "subject": "Pakistan Affairs",
+                "title": "Kashmir Dispute & Foreign Policy",
+                "text": "The Kashmir Issue.",
+                "keywords": ["kashmir", "dispute", "foreign", "policy", "india"],
+                "status": "draft",
+            },
+            {
+                "_id": "syl-amb-b",
+                "kind": "topic",
+                "subject": "Pakistan Affairs",
+                "title": "India Pakistan Relations",
+                "text": "Bilateral relations.",
+                "keywords": ["kashmir", "dispute", "foreign", "policy", "india"],
+                "status": "draft",
+            },
+        ]
+    )
+    db[PAST_QUESTIONS_COLLECTION].insert_one(
+        {
+            "_id": "q-amb",
+            "paperId": "pp-test-1",
+            "subject": "Pakistan Affairs",
+            "subjectGroup": "compulsory",
+            "year": 2024,
+            "text": "Discuss the Kashmir dispute and foreign policy with India.",
+            "options": [],
+            "tagStatus": "untagged",
+            "attempts": 0,
+        }
+    )
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+    args = SimpleNamespace(
+        dry_run=False, ai=False, retry_failed=False, subject="", limit=0
+    )
+    summary = tag_script.run(args)
+    assert summary["codeTagged"] == 0
+    assert summary["ambiguousBySubject"] == {"Pakistan Affairs": 1}
+    assert summary["aiNeededQuestions"] == 1
+    doc = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-amb"})
+    assert doc["tagStatus"] == "ai-pending"
+    assert doc["tagNote"] == "ambiguous-code-match"
+    assert doc.get("topicId") is None
 
 
 def test_tag_ai_batch_path_with_fake_client(monkeypatch):

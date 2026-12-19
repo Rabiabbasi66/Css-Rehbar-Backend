@@ -192,6 +192,25 @@ def topics_for_subject(topics: list[dict], subject_title: str) -> list[dict]:
     return [t for t in topics if (t.get("subject") or "") == subject_title]
 
 
+def _topic_hits(topic: dict, lowered: str) -> tuple[set[str], bool]:
+    """Return (matched keywords, has_long_hit) for one topic."""
+    keywords = topic.get("keywords") or topic_keywords(
+        topic.get("title") or "", topic.get("text") or ""
+    )
+    hits = {
+        kw
+        for kw in keywords
+        if re.search(r"(?<!\w)" + re.escape(kw) + r"\w*", lowered)
+    }
+    strong = any(len(kw) >= 9 for kw in hits)
+    return hits, strong
+
+
+def _passes_threshold(hits: set[str], strong: bool) -> bool:
+    # Require either two distinct keyword hits or one long distinctive hit.
+    return bool(hits) and (len(hits) >= 2 or strong)
+
+
 def tag_with_topics(
     subject_title: str,
     text: str,
@@ -200,8 +219,10 @@ def tag_with_topics(
 ) -> dict | None:
     """Deterministic tagger driven by real syllabus topic titles.
 
-    Returns the best matching syllabus topic doc, or ``None`` when no topic
-    reaches the threshold (the question then goes to the AI queue).
+    Returns a result dict for the best match, or ``None`` when no topic
+    reaches the threshold. When two different topics match almost equally
+    well the result has ``ambiguous=True`` — callers should send the
+    question to the AI queue instead of trusting the code tag.
     """
     candidates = topics_for_subject(topics, subject_title)
     if not candidates:
@@ -212,30 +233,53 @@ def tag_with_topics(
     if not content.strip():
         return None
     lowered = content.lower()
-    best: tuple[int, int, dict] | None = None
+
+    scored: list[tuple[int, dict, set[str], bool]] = []
     for topic in candidates:
+        hits, strong = _topic_hits(topic, lowered)
+        if not _passes_threshold(hits, strong):
+            continue
         keywords = topic.get("keywords") or topic_keywords(
             topic.get("title") or "", topic.get("text") or ""
         )
-        if not keywords:
-            continue
-        hits = {kw for kw in keywords if re.search(r"(?<!\w)" + re.escape(kw) + r"\w*", lowered)}
-        if not hits:
-            continue
-        # Require either two distinct keyword hits or one long distinctive hit.
-        strong = any(len(kw) >= 9 for kw in hits)
-        if len(hits) < 2 and not strong:
-            continue
         score = len(hits) * 10 + sum(len(kw) for kw in hits)
-        if best is None or score > best[0]:
-            best = (score, -len(keywords), topic)
-    if best is None:
+        scored.append((score, topic, hits, strong))
+    if not scored:
         return None
-    topic = best[2]
-    return {
-        "topicId": topic.get("_id") or topic.get("id"),
-        "topicTitle": topic.get("title") or "",
-        "topicSlug": topic.get("paperSlug") or "",
-        "paper": topic.get("paper") or "",
-        "topicNumber": topic.get("topicNumber") or "",
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_score, best_topic, best_hits, _ = scored[0]
+
+    # Ambiguity: a second distinct topic scores nearly as well with its
+    # own independent keyword evidence — the question sits on a boundary
+    # between two syllabus areas and should go to the AI queue.
+    ambiguous = False
+    runner_up = None
+    for score, topic, hits, _strong in scored[1:]:
+        if (
+            topic.get("_id") != best_topic.get("_id")
+            and score >= best_score * 0.85
+            and len(hits) >= 2
+        ):
+            ambiguous = True
+            runner_up = topic
+            break
+
+    keywords = best_topic.get("keywords") or topic_keywords(
+        best_topic.get("title") or "", best_topic.get("text") or ""
+    )
+    denom = max(1, min(len(keywords), 6))
+    confidence = round(min(1.0, len(best_hits) / denom), 2)
+    result = {
+        "topicId": best_topic.get("_id") or best_topic.get("id"),
+        "topicTitle": best_topic.get("title") or "",
+        "topicSlug": best_topic.get("paperSlug") or "",
+        "paper": best_topic.get("paper") or "",
+        "topicNumber": best_topic.get("topicNumber") or "",
+        "confidence": confidence,
+        "matchedTerms": tuple(sorted(best_hits))[:5],
+        "ambiguous": ambiguous,
     }
+    if ambiguous and runner_up is not None:
+        result["ambiguousTopicId"] = runner_up.get("_id") or runner_up.get("id")
+        result["ambiguousTopicTitle"] = runner_up.get("title") or ""
+    return result

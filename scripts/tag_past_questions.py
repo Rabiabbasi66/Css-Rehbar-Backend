@@ -75,11 +75,19 @@ def cache_key(subject: str, text: str, options: list[str]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _tag_update(tag_status: str, tag_source: str | None, topic_id, topic_title, **extra):
+def _tag_update(
+    tag_status: str,
+    tag_source: str | None,
+    topic_id,
+    topic_title,
+    tag_confidence=None,
+    **extra,
+):
     update = {
         "$set": {
             "tagStatus": tag_status,
             "tagSource": tag_source,
+            "tagConfidence": tag_confidence,
             "topicId": topic_id,
             "topicTitle": topic_title,
             "taggedAt": utcnow(),
@@ -148,18 +156,22 @@ def collect_work(db, args, syllabus_topics: list[dict]) -> dict:
 
     code_ops = []
     code_by_subject: dict[str, int] = {}
+    code_confidences: list[float] = []
+    ambiguous_notes: dict[str, dict] = {}
+    ambiguous_by_subject: dict[str, int] = {}
     ai_candidates = []  # (doc, cache_key)
     for doc in docs:
         attempts = int(doc.get("attempts") or 0)
         if doc.get("tagStatus") == TAG_STATUS_AI_FAILED and attempts >= MAX_AI_ATTEMPTS:
             continue
+        subject = doc.get("subject") or ""
         result = tag_with_topics(
-            doc.get("subject") or "",
+            subject,
             doc.get("text") or "",
             doc.get("options") or [],
             syllabus_topics,
         )
-        if result is not None:
+        if result is not None and not result.get("ambiguous"):
             code_ops.append(
                 (
                     {"_id": doc["_id"]},
@@ -168,14 +180,25 @@ def collect_work(db, args, syllabus_topics: list[dict]) -> dict:
                         TAG_SOURCE_CODE,
                         result["topicId"],
                         result["topicTitle"],
+                        tag_confidence=result.get("confidence"),
+                        tagMatchedTerms=list(result.get("matchedTerms") or []),
                     ),
                 )
             )
-            subject = doc.get("subject") or ""
             code_by_subject[subject] = code_by_subject.get(subject, 0) + 1
+            if result.get("confidence") is not None:
+                code_confidences.append(float(result["confidence"]))
         else:
+            if result is not None and result.get("ambiguous"):
+                # Two syllabus topics matched almost equally — do not trust
+                # the code tag; queue for AI and keep a note for review.
+                ambiguous_notes[str(doc["_id"])] = {
+                    "codeTopicTitle": result.get("topicTitle") or "",
+                    "ambiguousTopicTitle": result.get("ambiguousTopicTitle") or "",
+                }
+                ambiguous_by_subject[subject] = ambiguous_by_subject.get(subject, 0) + 1
             ai_candidates.append(
-                (doc, cache_key(doc.get("subject") or "", doc.get("text") or "", doc.get("options") or []))
+                (doc, cache_key(subject, doc.get("text") or "", doc.get("options") or []))
             )
 
     keys = sorted({key for _, key in ai_candidates})
@@ -184,12 +207,23 @@ def collect_work(db, args, syllabus_topics: list[dict]) -> dict:
         for doc in db[TOPIC_TAG_CACHE_COLLECTION].find({"_id": {"$in": keys}}):
             cached[doc["_id"]] = doc
 
+    source_by_subject: dict[str, dict[str, int]] = {
+        subject: {"code": count, "ai-cache": 0, "ai": 0}
+        for subject, count in code_by_subject.items()
+    }
+
+    def _bump(subject: str, source: str) -> None:
+        entry = source_by_subject.setdefault(subject, {"code": 0, "ai-cache": 0, "ai": 0})
+        entry[source] = entry.get(source, 0) + 1
+
     cache_ops = []
     ai_needed = []  # (doc, key) unique by key later
     seen_keys = set()
     for doc, key in ai_candidates:
+        subject = doc.get("subject") or ""
         hit = cached.get(key)
         if hit is not None:
+            _bump(subject, "ai-cache")
             cache_ops.append(
                 (
                     {"_id": doc["_id"]},
@@ -203,15 +237,21 @@ def collect_work(db, args, syllabus_topics: list[dict]) -> dict:
             )
         elif key not in seen_keys:
             seen_keys.add(key)
+            _bump(subject, "ai")
             ai_needed.append((doc, key))
         else:
             # Duplicate text within this batch: same AI answer will apply;
             # handle after the API call via a second cache lookup pass.
+            _bump(subject, "ai")
             ai_needed.append((doc, key))
     return {
         "docs": docs,
         "code_ops": code_ops,
         "code_by_subject": code_by_subject,
+        "code_confidences": code_confidences,
+        "ambiguous_notes": ambiguous_notes,
+        "ambiguous_by_subject": ambiguous_by_subject,
+        "source_by_subject": source_by_subject,
         "cache_ops": cache_ops,
         "ai_needed": ai_needed,
         "unique_ai_keys": len(seen_keys),
@@ -300,6 +340,13 @@ def run(args) -> dict:
         "candidates": len(work["docs"]),
         "codeTagged": len(work["code_ops"]),
         "codeTaggedBySubject": work["code_by_subject"],
+        "codeConfidenceMean": (
+            round(sum(work["code_confidences"]) / len(work["code_confidences"]), 3)
+            if work["code_confidences"]
+            else None
+        ),
+        "ambiguousBySubject": work["ambiguous_by_subject"],
+        "tagSourceBySubject": work["source_by_subject"],
         "cacheHits": len(work["cache_ops"]),
         "aiNeededQuestions": len(work["ai_needed"]),
         "aiCallsNeeded": len(batches),
@@ -496,15 +543,18 @@ def run(args) -> dict:
         # Mark leftovers so the queue state is explicit.
         questions = db[PAST_QUESTIONS_COLLECTION]
         for index, (doc, _) in enumerate(work["ai_needed"], start=1):
-            questions.update_one(
-                {"_id": doc["_id"]},
-                {
-                    "$set": {
-                        "tagStatus": TAG_STATUS_AI_PENDING,
-                        "updatedAt": utcnow(),
-                    }
-                },
-            )
+            note = work["ambiguous_notes"].get(str(doc["_id"]))
+            update = {
+                "$set": {
+                    "tagStatus": TAG_STATUS_AI_PENDING,
+                    "updatedAt": utcnow(),
+                }
+            }
+            if note:
+                update["$set"]["tagNote"] = "ambiguous-code-match"
+                update["$set"]["ambiguousCodeTopic"] = note["codeTopicTitle"]
+                update["$set"]["ambiguousRunnerUpTopic"] = note["ambiguousTopicTitle"]
+            questions.update_one({"_id": doc["_id"]}, update)
             if index % 500 == 0:
                 record_progress(
                     "tag-past-questions",

@@ -20,6 +20,7 @@ PIPELINE_STATE_COLLECTION = "pipeline_state"
 
 _COMPULSORY_TITLES = {s["title"] for s in COMPULSORY_SUBJECTS}
 
+TAG_SOURCE_NONE = "none"
 TAG_SOURCE_CODE = "code"
 TAG_SOURCE_AI = "ai"
 TAG_SOURCE_AI_CACHE = "ai-cache"
@@ -82,7 +83,9 @@ def question_document(
         "tagStatus": TAG_STATUS_UNTAGGED,
         "topicId": None,
         "topicTitle": None,
-        "tagSource": None,
+        "tagSource": TAG_SOURCE_NONE,
+        "tagConfidence": None,
+        "tagNote": None,
         "taggedAt": None,
         "createdAt": now,
         "updatedAt": now,
@@ -92,6 +95,8 @@ def question_document(
 _TAG_FIELDS = (
     "tagStatus",
     "tagSource",
+    "tagConfidence",
+    "tagNote",
     "topicId",
     "topicTitle",
     "taggedAt",

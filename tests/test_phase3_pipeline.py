@@ -734,6 +734,139 @@ def test_import_past_questions_retries_transient_db_error(tmp_path, monkeypatch)
     assert db[PAST_QUESTIONS_COLLECTION].count_documents({"paperId": "pp-retry"}) == 1
 
 
+def test_import_past_questions_repairs_blank_subject_and_keeps_tags(
+    tmp_path, monkeypatch
+):
+    """Regression: paper docs must project subject/title/year/paperCode so
+    question docs get the canonical subject — and re-import must repair
+    already-imported docs without dropping their topic tags."""
+    import importlib
+
+    import_mod = importlib.import_module("scripts.import_past_questions")
+    from app.services.content_service import PAST_PAPERS_COLLECTION
+
+    parsed_dir = tmp_path / "parsed"
+    parsed_dir.mkdir()
+    (parsed_dir / "2024_Pakistan-Affairs.json").write_text(
+        json.dumps(
+            {
+                "fileName": "2024_Pakistan-Affairs.pdf",
+                "parserStatus": "ok",
+                "canonicalSubject": "Pakistan Affairs",
+                "counts": {"total": 1},
+                "questions": [
+                    {
+                        "number": 1,
+                        "questionType": "descriptive",
+                        "text": "Discuss the Kashmir dispute.",
+                        "section": "",
+                        "page": 1,
+                        "marks": 20,
+                        "options": [],
+                        "subparts": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    db = mongomock.MongoClient().db
+    # Paper doc shaped like the real collection: canonical title in
+    # ``subject``, manifest-style title, numeric year.
+    db[PAST_PAPERS_COLLECTION].insert_one(
+        {
+            "_id": "pp-real",
+            "fileName": "2024_Pakistan-Affairs.pdf",
+            "title": "Pakistan Affairs 2024",
+            "subject": "Pakistan Affairs",
+            "year": 2024,
+            "paperCode": "CE-05",
+        }
+    )
+    # Existing question doc as produced by the buggy projection:
+    # blank subject/year, but already code-tagged.
+    db[PAST_QUESTIONS_COLLECTION].insert_one(
+        {
+            "_id": "pp-real#0001",
+            "paperId": "pp-real",
+            "fileName": "2024_Pakistan-Affairs.pdf",
+            "paperTitle": "",
+            "subject": "",
+            "subjectGroup": "",
+            "paperCode": "",
+            "year": None,
+            "seq": 1,
+            "number": 1,
+            "questionType": "descriptive",
+            "answerStatus": "not_applicable",
+            "text": "Discuss the Kashmir dispute.",
+            "options": [],
+            "subparts": [],
+            "tagStatus": "code",
+            "tagSource": "code",
+            "topicId": "syl-pa-kashmir",
+            "topicTitle": "Kashmir Dispute",
+            "taggedAt": "2026-01-01T00:00:00+00:00",
+        }
+    )
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+
+    args = SimpleNamespace(dry_run=False, parsed_dir=str(parsed_dir))
+    summary = import_mod.run(args)
+    assert summary["failed"] == []
+    assert summary["imported"] == 1
+
+    doc = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "pp-real#0001"})
+    assert doc["subject"] == "Pakistan Affairs"
+    assert doc["subjectGroup"] == "compulsory"
+    assert doc["year"] == 2024
+    assert doc["paperTitle"] == "Pakistan Affairs 2024"
+    assert doc["paperCode"] == "CE-05"
+    # Tags survive the repair.
+    assert doc["tagStatus"] == "code"
+    assert doc["topicId"] == "syl-pa-kashmir"
+
+
+def test_tag_dry_run_warns_on_blank_subjects(monkeypatch):
+    db = mongomock.MongoClient().db
+    _seed_syllabus_topics(db)
+    # 20 questions with blank subject + 1 normal -> >5% blank.
+    for i in range(20):
+        db[PAST_QUESTIONS_COLLECTION].insert_one(
+            {
+                "_id": f"q-blank-{i}",
+                "paperId": "pp-x",
+                "subject": "",
+                "subjectGroup": "",
+                "text": f"Question number {i} about nothing.",
+                "options": [],
+                "tagStatus": "untagged",
+            }
+        )
+    db[PAST_QUESTIONS_COLLECTION].insert_one(
+        {
+            "_id": "q-ok",
+            "paperId": "pp-test-1",
+            "subject": "Pakistan Affairs",
+            "subjectGroup": "compulsory",
+            "text": "Discuss the Kashmir dispute in foreign policy.",
+            "options": [],
+            "tagStatus": "untagged",
+        }
+    )
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+    args = SimpleNamespace(
+        dry_run=True, ai=False, retry_failed=False, subject="", limit=0
+    )
+    summary = tag_script.run(args)
+    assert summary["blankSubjectQuestions"] == 20
+    assert summary["blankSubjectPct"] == 95.2
+    assert summary["warnings"]
+
+
 def test_topic_frequency(mongo_db):
     now_docs = [
         {

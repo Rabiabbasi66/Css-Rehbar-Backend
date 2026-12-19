@@ -109,9 +109,15 @@ def _import_one(db, paper: dict, entry: dict, summary: dict) -> None:
     paper_id = str(paper.get("_id"))
     questions = entry.get("questions") or []
     counts = entry.get("counts") or {}
+    # Paper docs store the canonical subject title in ``subject``; fall back
+    # to the parsed entry's canonicalSubject for older/sparse paper docs.
+    paper_view = dict(paper)
+    paper_view["subject"] = (paper.get("subject") or "").strip() or (
+        entry.get("canonicalSubject") or ""
+    )
     if status == "ok" and questions:
         docs = [
-            question_document(paper, q, seq=i, parser_version=PARSER_VERSION)
+            question_document(paper_view, q, seq=i, parser_version=PARSER_VERSION)
             for i, q in enumerate(questions, start=1)
         ]
         replace_paper_questions(db, paper_id, docs)
@@ -156,9 +162,21 @@ def run(args) -> dict:
     from app.db import close_client, get_database  # noqa: E402
 
     db = get_database()
+    # NOTE: the projection must include every field question_document()
+    # reads — a fileName-only projection silently produced questions with
+    # empty subject/year/title (found via tag --dry-run showing "" subjects).
     papers = {
         doc.get("fileName"): doc
-        for doc in db[PAST_PAPERS_COLLECTION].find({}, {"fileName": 1})
+        for doc in db[PAST_PAPERS_COLLECTION].find(
+            {},
+            {
+                "fileName": 1,
+                "subject": 1,
+                "title": 1,
+                "year": 1,
+                "paperCode": 1,
+            },
+        )
     }
     total = len(entries)
     for index, (file_name, entry) in enumerate(sorted(entries.items()), start=1):

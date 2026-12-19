@@ -331,8 +331,25 @@ def run(args) -> dict:
     work = collect_work(db, args, syllabus_topics)
     batches = plan_ai_batches(work["ai_needed"])
     cap = settings.gemini_daily_call_cap
+    blank_subjects = sum(
+        1 for doc in work["docs"] if not (doc.get("subject") or "").strip()
+    )
+    blank_pct = (
+        round(100 * blank_subjects / len(work["docs"]), 1) if work["docs"] else 0.0
+    )
+    warnings = []
+    if blank_pct > 5:
+        warnings.append(
+            f"{blank_subjects} of {len(work['docs'])} candidate questions "
+            f"({blank_pct}%) have a blank subject — the code tagger cannot "
+            "match them and they would all go to the AI queue. Re-run "
+            "import_past_questions.py to repair the documents first."
+        )
     summary = {
         "dryRun": bool(args.dry_run),
+        "warnings": warnings,
+        "blankSubjectQuestions": blank_subjects,
+        "blankSubjectPct": blank_pct,
         "aiEnabled": bool(args.ai),
         "geminiConfigured": bool(settings.gemini_api_key.get_secret_value().strip()),
         "dailyCap": cap,
@@ -587,6 +604,8 @@ def main() -> None:
     args = parser.parse_args()
 
     summary = run(args)
+    for warning in summary.get("warnings") or []:
+        print(f"WARNING: {warning}", file=sys.stderr)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
 

@@ -2,12 +2,14 @@ import logging
 import re
 
 from app.data.curriculum_seed import CURRICULUM_SEED, CURRICULUM_SEED_KEY
-from app.data.subjects import find_subject_by_title
+from app.data.subjects import find_subject_by_title, list_all_subjects
 from app.services.content_service import list_approved_mcqs
+from app.services.syllabus_topics import SYLLABUS_TOPICS_COLLECTION
 
 logger = logging.getLogger(__name__)
 
 APPROVED_TOPIC_PREFIX = "approved-topic-"
+SYLLABUS_TOPIC_PREFIX = "syllabus-"
 
 
 def _slugify(value: str) -> str:
@@ -86,6 +88,80 @@ def _merge_approved_mcqs(subjects: list[dict], approved_mcqs: list[dict]) -> Non
                 existing_ids.add(question_id)
 
 
+def _syllabus_draft_topic(doc: dict) -> dict:
+    """Render one ``syllabus_topics`` doc as a draft curriculum topic."""
+    topic_id = doc.get("_id") or doc.get("id")
+    title = doc.get("title") or "Untitled syllabus topic"
+    number = doc.get("topicNumber") or ""
+    paper = doc.get("paper") or ""
+    label = f"{number}. {title}" if number else title
+    return {
+        "id": f"{SYLLABUS_TOPIC_PREFIX}{topic_id}",
+        "title": label,
+        "status": "draft",
+        "source": "syllabus",
+        "paper": paper,
+        "lessons": [
+            {
+                "id": f"{SYLLABUS_TOPIC_PREFIX}{topic_id}-outline",
+                "title": f"Official syllabus outline — {paper or 'FPSC'}",
+                "duration": "draft",
+                "summary": doc.get("text") or "",
+                "keyPoints": [],
+                "quiz": [],
+            }
+        ],
+    }
+
+
+def _merge_syllabus_drafts(db, subjects: list[dict]) -> None:
+    """Append official syllabus topics as draft topics, read-time only.
+
+    Nothing is written to ``curriculum_subjects`` — the merge happens on
+    every read so reseeding the curriculum can never wipe the drafts.
+    """
+    try:
+        docs = list(
+            db[SYLLABUS_TOPICS_COLLECTION]
+            .find({"kind": "topic"})
+            .sort("_id", 1)
+        )
+    except Exception:
+        logger.exception("Failed to load syllabus topics")
+        return
+    if not docs:
+        return
+
+    canonical = {s["title"]: s for s in list_all_subjects()}
+    by_subject: dict[str, list[dict]] = {}
+    for doc in docs:
+        by_subject.setdefault(doc.get("subject") or "", []).append(doc)
+
+    for subject_title, topic_docs in by_subject.items():
+        if not subject_title:
+            continue
+        target = next(
+            (s for s in subjects if (s.get("title") or "").lower() == subject_title.lower()),
+            None,
+        )
+        if target is None:
+            record = canonical.get(subject_title) or {}
+            target = {
+                "id": record.get("id") or f"subject-{_slugify(subject_title)}",
+                "code": record.get("code") or "",
+                "title": subject_title,
+                "topics": [],
+            }
+            subjects.append(target)
+        existing_ids = {t.get("id") for t in target.get("topics", [])}
+        for doc in topic_docs:
+            draft = _syllabus_draft_topic(doc)
+            if draft["id"] in existing_ids:
+                continue
+            target.setdefault("topics", []).append(draft)
+            existing_ids.add(draft["id"])
+
+
 def seed_curriculum(db) -> dict:
     """Upsert the default curriculum into MongoDB without touching other subjects."""
     upserted = 0
@@ -133,4 +209,5 @@ def list_curriculum(db) -> list[dict]:
         }
         subjects.append(subject)
     _merge_approved_mcqs(subjects, list_approved_mcqs(db))
+    _merge_syllabus_drafts(db, subjects)
     return subjects

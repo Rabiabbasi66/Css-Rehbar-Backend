@@ -299,21 +299,41 @@ def plan_ai_batches(ai_needed: list[tuple[dict, str]], batch_size: int = AI_BATC
 
 
 def apply_bulk_ops(db, ops, job: str = "tag-past-questions") -> int:
-    """Apply (filter, update) pairs one by one.
+    """Apply (filter, update) pairs in chunks.
 
-    ``update_one`` is used instead of ``bulk_write`` so the script also runs
-    on mongomock (test suite) and stays resumable after interruptions.
+    ``bulk_write`` sends hundreds of updates in one round-trip — important
+    for remote MongoDB (Atlas) where per-document ``update_one`` calls cost
+    ~100-300 ms each. Falls back to one-by-one ``update_one`` when the
+    driver/backend does not support bulk writes (e.g. mongomock), which
+    also keeps the script resumable after interruptions.
     """
+    from pymongo import UpdateOne
+
     collection = db[PAST_QUESTIONS_COLLECTION]
     applied = 0
     total = len(ops)
-    for index, (filter_doc, update) in enumerate(ops, start=1):
+    chunk_size = 500
+    for start in range(0, total, chunk_size):
+        chunk = ops[start : start + chunk_size]
+        done = False
         try:
-            result = collection.update_one(filter_doc, update)
+            result = collection.bulk_write(
+                [UpdateOne(filter_doc, update) for filter_doc, update in chunk],
+                ordered=False,
+            )
             applied += result.modified_count
+            done = True
         except Exception:
-            continue
-        if index % 500 == 0:
+            pass
+        if not done:
+            for filter_doc, update in chunk:
+                try:
+                    result = collection.update_one(filter_doc, update)
+                    applied += result.modified_count
+                except Exception:
+                    continue
+        index = min(start + chunk_size, total)
+        if index % 500 == 0 or index == total:
             record_progress(
                 job,
                 status="running",
@@ -558,10 +578,10 @@ def run(args) -> dict:
                 )
     elif batches:
         # Mark leftovers so the queue state is explicit.
-        questions = db[PAST_QUESTIONS_COLLECTION]
-        for index, (doc, _) in enumerate(work["ai_needed"], start=1):
+        pending_ops = []
+        for doc, _ in work["ai_needed"]:
             note = work["ambiguous_notes"].get(str(doc["_id"]))
-            update = {
+            update: dict = {
                 "$set": {
                     "tagStatus": TAG_STATUS_AI_PENDING,
                     "updatedAt": utcnow(),
@@ -571,13 +591,8 @@ def run(args) -> dict:
                 update["$set"]["tagNote"] = "ambiguous-code-match"
                 update["$set"]["ambiguousCodeTopic"] = note["codeTopicTitle"]
                 update["$set"]["ambiguousRunnerUpTopic"] = note["ambiguousTopicTitle"]
-            questions.update_one({"_id": doc["_id"]}, update)
-            if index % 500 == 0:
-                record_progress(
-                    "tag-past-questions",
-                    status="running",
-                    progress=f"{index}/{len(work['ai_needed'])} queued for AI tagging",
-                )
+            pending_ops.append(({"_id": doc["_id"]}, update))
+        apply_bulk_ops(db, pending_ops, job="tag-past-questions-pending")
 
     summary["dbSize"] = _db_size(db)
     summary["aiCallsToday"] = int((_ai_state(db)).get("calls") or 0)

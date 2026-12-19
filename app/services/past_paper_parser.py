@@ -28,6 +28,7 @@ SECTION_HEADING_RE = re.compile(
     r"^\s*\(?\s*SECTION\s*[-–]?\s*([A-Z])\s*\)?\s*(.*)$", re.I
 )
 Q_NUMBER_RE = re.compile(r"^\s*Q\.?\s*(?:No\.?\s*)?(\d+)\s*(?:[\.\)]\s*|\s+)(.*)$", re.I)
+EMBEDDED_Q_RE = re.compile(r"Q\.?\s*No\.?\s*(\d{1,2})\s*\.", re.I)
 TOP_NUMBER_RE = re.compile(r"^\s*(\d{1,2})(?:\s*[\.\)]|\s)\s*(.+)$")
 OPTION_MARKER_RE = re.compile(r"\(([A-D])\)")
 MCQ_MARKS_RE = re.compile(r"\(\s*(\d{1,3})\s*[x×X]\s*(\d{1,3})\s*=\s*(\d{1,3})\s*\)")
@@ -401,6 +402,26 @@ def parse_paper(
                 if current_desc_number is not None:
                     current_desc_lines.append((page_number, line))
                     continue
+
+            # RTL/bidi text can push "Q. No. N." away from the line start;
+            # treat an embedded marker as a boundary when numbering is sequential.
+            if mod == "desc":
+                embedded_q = EMBEDDED_Q_RE.search(stripped)
+                if embedded_q:
+                    number = int(embedded_q.group(1))
+                    if not seen_desc_numbers:
+                        expected_desc = 2 if seen_mcq_numbers else number
+                    else:
+                        expected_desc = max(seen_desc_numbers) + 1
+                    if number == expected_desc:
+                        flush_desc()
+                        flush_essay()
+                        current_desc_number = number
+                        seen_desc_numbers.add(number)
+                        current_desc_lines = [
+                            (page_number, stripped[embedded_q.end() :].strip())
+                        ]
+                        continue
 
             if mod == "mcq":
                 top_match = TOP_NUMBER_RE.match(line)

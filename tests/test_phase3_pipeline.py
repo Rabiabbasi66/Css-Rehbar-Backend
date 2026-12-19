@@ -1,0 +1,423 @@
+"""Phase 3 pipeline tests: parser helpers, question docs, tagging, reports.
+
+All tests run offline — no MongoDB, Firebase or Gemini credentials needed.
+"""
+
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import mongomock
+import pytest
+
+from app.data.past_paper_topics import list_topics, tag_with_code
+from app.services import gemini_client
+from app.services.past_paper_extraction import extract_pdf_document, render_text_file
+from app.services.past_paper_parser import parse_paper
+from app.services.past_questions import (
+    PAST_QUESTIONS_COLLECTION,
+    TOPIC_TAG_CACHE_COLLECTION,
+    question_document,
+    replace_paper_questions,
+    subject_group,
+    topic_frequency,
+)
+from scripts import parse_past_papers as parse_script
+from scripts import tag_past_questions as tag_script
+
+
+def make_pdf_bytes(text: str) -> bytes:
+    """Minimal single-page PDF with a real text layer (pypdf-readable)."""
+    stream = f"BT /F1 12 Tf 50 750 Td ({text}) Tj ET".encode()
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+    ]
+    out = io.BytesIO()
+    out.write(b"%PDF-1.4\n")
+    offsets = []
+    for index, body in enumerate(objects, start=1):
+        offsets.append(out.tell())
+        out.write(f"{index} 0 obj\n".encode() + body + b"\nendobj\n")
+    xref = out.tell()
+    out.write(f"xref\n0 {len(objects) + 1}\n".encode())
+    out.write(b"0000000000 65535 f \n")
+    for offset in offsets:
+        out.write(f"{offset:010d} 00000 n \n".encode())
+    out.write(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode()
+    )
+    return out.getvalue()
+
+
+SAMPLE_PAGES = [
+    """FEDERAL PUBLIC SERVICE COMMISSION
+COMPETITIVE EXAMINATION - 2024
+PAPER: PAKISTAN AFFAIRS
+PART-I (MCQS)
+MAXIMUM MARKS = 20
+Q.1. SELECT THE BEST OPTION.
+1. The Kashmir dispute was referred to the United Nations in
+(A) 1948 (B) 1956 (C) 1965 (D) 1971
+2. Which amendment to the constitution introduced the prime minister?
+(A) 8th (B) 18th (C) 21st (D) 22nd
+PART-II (DESCRIPTIVE)
+MAXIMUM MARKS = 80
+Q.2. Discuss the role of the Kashmir dispute in Pakistan's foreign policy. (20)
+Q.3. Critically examine the 1973 Constitution. (20)
+""",
+]
+
+
+def test_extract_pdf_document_text_layer(tmp_path: Path):
+    pdf = tmp_path / "sample.pdf"
+    pdf.write_bytes(make_pdf_bytes("CSS Phase Three Test Paper"))
+    doc = extract_pdf_document(pdf, allow_ocr=False)
+    assert doc.used_ocr is False
+    assert doc.page_count >= 1
+    assert "CSS Phase Three Test Paper" in "".join(doc.pages)
+    rendered = render_text_file(doc.pages)
+    assert "===== PAGE 1 =====" in rendered
+
+
+def test_pages_from_text_roundtrip():
+    rendered = render_text_file(["alpha", "beta"])
+    pages = parse_past_papers_pages(rendered)
+    assert len(pages) == 2
+    assert "alpha" in pages[0] and "beta" in pages[1]
+
+
+def parse_past_papers_pages(text: str):
+    return parse_script.pages_from_text(text)
+
+
+def test_parse_paper_splits_mcq_and_descriptive():
+    parsed = parse_paper(
+        subject="Pakistan Affairs",
+        year=2024,
+        pages=SAMPLE_PAGES,
+        canonical_subject="Pakistan Affairs",
+        filename_stem="2024_Pakistan-Affairs",
+    )
+    mcqs = [q for q in parsed.questions if q.question_type == "mcq"]
+    desc = [q for q in parsed.questions if q.question_type == "descriptive"]
+    assert len(mcqs) == 2
+    assert len(desc) == 2
+    assert mcqs[0].options == ["1948", "1956", "1965", "1971"]
+    assert desc[0].marks == 20
+    assert "Kashmir" in desc[0].text
+
+
+def test_count_flags():
+    assert parse_script.count_flags({"mcq": 0, "descriptive": 0, "total": 0}) == ["no-questions"]
+    assert parse_script.count_flags({"mcq": 20, "descriptive": 8, "total": 28}) == []
+    assert any("mcq-count" in f for f in parse_script.count_flags({"mcq": 3, "descriptive": 5, "total": 8}))
+
+
+def test_parse_one_unsupported_subject(tmp_path: Path):
+    raw = tmp_path / "raw"
+    text = tmp_path / "text"
+    raw.mkdir()
+    text.mkdir()
+    pdf = raw / "2024_Pashto.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    (text / "2024_Pashto.txt").write_text("some text", encoding="utf-8")
+    args = SimpleNamespace(text_dir=str(text))
+    row = {"subject": "Pashto", "year": "2024", "category": "optional", "source_url": ""}
+    entry = parse_script.parse_one(pdf, row, args)
+    assert entry["parserStatus"] == "unsupported-parser"
+    assert entry["questions"] == []
+
+
+def test_parse_one_missing_text(tmp_path: Path):
+    raw = tmp_path / "raw"
+    text = tmp_path / "text"
+    raw.mkdir()
+    text.mkdir()
+    pdf = raw / "2024_Pakistan-Affairs.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    args = SimpleNamespace(text_dir=str(text))
+    row = {"subject": "Pakistan Affairs", "year": "2024", "category": "compulsory"}
+    entry = parse_script.parse_one(pdf, row, args)
+    assert entry["parserStatus"] == "missing-text"
+
+
+def test_parse_one_ok_writes_questions(tmp_path: Path):
+    raw = tmp_path / "raw"
+    text = tmp_path / "text"
+    raw.mkdir()
+    text.mkdir()
+    pdf = raw / "2024_Pakistan-Affairs.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    rendered = render_text_file(SAMPLE_PAGES)
+    (text / "2024_Pakistan-Affairs.txt").write_text(rendered, encoding="utf-8")
+    args = SimpleNamespace(text_dir=str(text))
+    row = {"subject": "Pakistan Affairs", "year": "2024", "category": "compulsory"}
+    entry = parse_script.parse_one(pdf, row, args)
+    assert entry["parserStatus"] == "ok"
+    assert entry["counts"]["total"] == 4
+    assert entry["canonicalSubject"] == "Pakistan Affairs"
+
+
+def _paper_doc():
+    return {
+        "_id": "pp-test-1",
+        "id": "pp-test-1",
+        "fileName": "2024_Pakistan-Affairs.pdf",
+        "title": "Pakistan Affairs 2024",
+        "subject": "Pakistan Affairs",
+        "paperCode": "CE-05",
+        "year": 2024,
+    }
+
+
+def test_question_document_and_replace():
+    db = mongomock.MongoClient().db
+    paper = _paper_doc()
+    q = {
+        "number": 2,
+        "questionType": "descriptive",
+        "text": "Discuss Kashmir.",
+        "section": "Part-II (Descriptive)",
+        "page": 2,
+        "marks": 20,
+        "options": [],
+        "subparts": [],
+    }
+    doc = question_document(paper, q, seq=1, parser_version="phase3-v1")
+    assert doc["_id"] == "pp-test-1#0001"
+    assert doc["subjectGroup"] == "compulsory"
+    assert doc["tagStatus"] == "untagged"
+    assert doc["source"] == "fpsc.gov.pk"
+    replace_paper_questions(db, "pp-test-1", [doc])
+    replace_paper_questions(db, "pp-test-1", [doc])  # idempotent
+    assert db[PAST_QUESTIONS_COLLECTION].count_documents({"paperId": "pp-test-1"}) == 1
+
+
+def test_subject_group():
+    assert subject_group("Pakistan Affairs") == "compulsory"
+    assert subject_group("Economics") == "optional"
+
+
+def test_tag_with_code_and_topics():
+    result = tag_with_code(
+        "Pakistan Affairs",
+        "Discuss the Kashmir dispute and foreign policy towards India.",
+    )
+    assert result is not None
+    assert result.topic_id.startswith("pakistan-affairs:")
+    topics = list_topics("Pakistan Affairs")
+    assert any(t["id"] == result.topic_id for t in topics)
+
+
+def _seed_questions(db):
+    paper = _paper_doc()
+    base = {
+        "paperId": "pp-test-1",
+        "subject": "Pakistan Affairs",
+        "subjectGroup": "compulsory",
+        "year": 2024,
+        "options": [],
+    }
+    db[PAST_QUESTIONS_COLLECTION].insert_many(
+        [
+            dict(
+                base,
+                _id="q-code",
+                text="Discuss the Kashmir dispute in foreign policy.",
+                tagStatus="untagged",
+            ),
+            dict(
+                base,
+                _id="q-ai",
+                text="xyzzy quux blorp frobnicate.",
+                tagStatus="untagged",
+            ),
+        ]
+    )
+
+
+def test_tag_dry_run_counts(monkeypatch):
+    db = mongomock.MongoClient().db
+    _seed_questions(db)
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+    args = SimpleNamespace(
+        dry_run=True, ai=False, retry_failed=False, subject="", limit=0
+    )
+    summary = tag_script.run(args)
+    assert summary["candidates"] == 2
+    assert summary["codeTagged"] == 1
+    assert summary["aiCallsNeeded"] == 1
+    assert summary["aiTagged"] == 0
+    # Dry run must not write.
+    statuses = {
+        d["_id"]: d["tagStatus"]
+        for d in db[PAST_QUESTIONS_COLLECTION].find({}, {"tagStatus": 1})
+    }
+    assert statuses == {"q-code": "untagged", "q-ai": "untagged"}
+
+
+def test_tag_run_code_and_pending(monkeypatch):
+    db = mongomock.MongoClient().db
+    _seed_questions(db)
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+    args = SimpleNamespace(
+        dry_run=False, ai=False, retry_failed=False, subject="", limit=0
+    )
+    summary = tag_script.run(args)
+    assert summary["codeTagged"] == 1
+    assert summary["aiNeededQuestions"] == 1
+    doc = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-code"})
+    assert doc["tagStatus"] == "code"
+    assert doc["topicId"].startswith("pakistan-affairs:")
+    pending = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-ai"})
+    assert pending["tagStatus"] == "ai-pending"
+
+
+def test_tag_ai_path_with_fake_client(monkeypatch):
+    db = mongomock.MongoClient().db
+    _seed_questions(db)
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+
+    calls = []
+
+    def fake_tag(**kwargs):
+        calls.append(kwargs)
+        return "foreign-policy-kashmir" if False else next(
+            t["slug"] for t in kwargs["topics"] if "foreign" in t["slug"]
+        )
+
+    monkeypatch.setattr(tag_script, "tag_question_topic", fake_tag)
+    monkeypatch.setattr(tag_script.time, "sleep", lambda *_: None)
+    fake_settings = SimpleNamespace(
+        gemini_api_key=SimpleNamespace(get_secret_value=lambda: "fake-key"),
+        gemini_model="gemini-test",
+        gemini_daily_call_cap=50,
+        gemini_request_pause_seconds=0,
+    )
+    monkeypatch.setattr(tag_script, "get_settings", lambda: fake_settings)
+
+    args = SimpleNamespace(
+        dry_run=False, ai=True, retry_failed=False, subject="", limit=0
+    )
+    summary = tag_script.run(args)
+    assert summary["aiCallsUsed"] == 1
+    assert summary["aiTagged"] == 1
+    assert len(calls) == 1
+    doc = db[PAST_QUESTIONS_COLLECTION].find_one({"_id": "q-ai"})
+    assert doc["tagStatus"] == "ai"
+    assert doc["tagSource"] == "ai"
+    assert doc["topicId"].startswith("pakistan-affairs:")
+    # Cache was populated; a second identical question would hit it.
+    assert db[TOPIC_TAG_CACHE_COLLECTION].count_documents({}) == 1
+
+
+def test_tag_ai_daily_cap(monkeypatch):
+    db = mongomock.MongoClient().db
+    _seed_questions(db)
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+
+    def fake_tag(**kwargs):
+        raise gemini_client.GeminiError("boom")
+
+    monkeypatch.setattr(tag_script, "tag_question_topic", fake_tag)
+    monkeypatch.setattr(tag_script.time, "sleep", lambda *_: None)
+    fake_settings = SimpleNamespace(
+        gemini_api_key=SimpleNamespace(get_secret_value=lambda: "fake-key"),
+        gemini_model="gemini-test",
+        gemini_daily_call_cap=0,  # cap of 0 disables AI calls
+        gemini_request_pause_seconds=0,
+    )
+    monkeypatch.setattr(tag_script, "get_settings", lambda: fake_settings)
+    args = SimpleNamespace(
+        dry_run=False, ai=True, retry_failed=False, subject="", limit=0
+    )
+    summary = tag_script.run(args)
+    assert summary["aiCallsUsed"] == 0
+    assert summary["aiFailed"] == 0
+
+
+def test_gemini_client_response_parsing(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [{"text": '{"topic_slug": "foreign-policy-kashmir"}'}]
+                            }
+                        }
+                    ]
+                }
+            ).encode()
+
+    def fake_urlopen(request, timeout=60):
+        captured["url"] = request.full_url
+        captured["body"] = json.loads(request.data.decode())
+        return FakeResponse()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    topics = [{"slug": "foreign-policy-kashmir", "title": "Foreign Policy", "id": "x:y"}]
+    slug = gemini_client.tag_question_topic(
+        api_key="test-key",
+        model="gemini-test",
+        subject_title="Pakistan Affairs",
+        topics=topics,
+        question_text="Kashmir policy?",
+        options=["a", "b"],
+    )
+    assert slug == "foreign-policy-kashmir"
+    assert "generativelanguage.googleapis.com" in captured["url"]
+    assert "key=test-key" in captured["url"]
+
+
+def test_topic_frequency(mongo_db):
+    now_docs = [
+        {
+            "_id": f"q{i}",
+            "paperId": "p1",
+            "subject": "Pakistan Affairs",
+            "subjectGroup": "compulsory",
+            "year": 2024,
+            "topicId": "pakistan-affairs:foreign-policy",
+            "topicTitle": "Foreign Policy & Kashmir",
+        }
+        for i in range(3)
+    ]
+    now_docs.append(
+        {
+            "_id": "q9",
+            "paperId": "p1",
+            "subject": "Pakistan Affairs",
+            "subjectGroup": "compulsory",
+            "year": 2023,
+            "topicId": "pakistan-affairs:ideology-movement",
+            "topicTitle": "Ideology & Pakistan Movement",
+        }
+    )
+    mongo_db[PAST_QUESTIONS_COLLECTION].insert_many(now_docs)
+    rows = topic_frequency(mongo_db)
+    assert len(rows) == 2
+    foreign = next(r for r in rows if r["topicId"] == "pakistan-affairs:foreign-policy")
+    assert foreign["count"] == 3
+    assert foreign["year"] == 2024

@@ -2,7 +2,7 @@ import argparse
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -20,6 +20,22 @@ from scripts.admin_role import change_user_role  # noqa: E402
 
 E2E_PROJECT_ID = "demo-css-rehbar-e2e"
 E2E_PASSWORD = "E2ePass123!"
+
+TEST_MCQ_SUBJECTS = [
+    "English Essay",
+    "English Precis & Composition",
+    "General Science & Ability",
+    "Current Affairs",
+    "Pakistan Affairs",
+    "Islamic Studies / Ethics",
+    "International Relations",
+    "Public Administration",
+    "History of USA",
+    "Gender Studies",
+    "Constitutional Law",
+    "Urdu Literature",
+]
+TEST_MCQS_PER_SUBJECT = 30
 
 TEST_USERS = [
     {
@@ -168,6 +184,78 @@ def create_test_users():
     }
 
 
+def seed_test_mcqs():
+    settings, _ = _safe_test_settings()
+    db = get_database()
+    if db.name != E2E_TEST_DATABASE:
+        raise SystemExit(f"Refusing to modify unexpected database: {db.name}")
+    now = datetime.now(timezone.utc)
+    db.admin_mcqs.delete_many({"_id": {"$regex": "^e2e-mcq-"}})
+    documents = []
+    for subject_index, subject in enumerate(TEST_MCQ_SUBJECTS, start=1):
+        slug = subject.lower().replace("&", "and").replace("/", " ")
+        slug = "-".join(part for part in "".join(
+            char if char.isalnum() else " " for char in slug
+        ).split())
+        for number in range(1, TEST_MCQS_PER_SUBJECT + 1):
+            mcq_id = f"e2e-mcq-{subject_index:02d}-{number:03d}-{slug[:30]}"
+            documents.append(
+                {
+                    "_id": mcq_id,
+                    "id": mcq_id,
+                    "subject": subject,
+                    "year": 2024,
+                    "prompt": f"E2E {subject} question {number}: choose the correct option.",
+                    "options": [
+                        "Approved answer",
+                        "Distractor one",
+                        "Distractor two",
+                        "Distractor three",
+                    ],
+                    "correctIndex": 0,
+                    "status": "approved",
+                    "createdAt": now,
+                    "updatedAt": now,
+                    "createdBy": "e2e-test-script",
+                    "reviewedAt": now,
+                    "reviewedBy": "e2e-test-script",
+                }
+            )
+    db.admin_mcqs.insert_many(documents)
+    return {
+        "database": db.name,
+        "firebaseProject": settings.firebase_project_id,
+        "subjects": len(TEST_MCQ_SUBJECTS),
+        "perSubject": TEST_MCQS_PER_SUBJECT,
+        "inserted": len(documents),
+    }
+
+
+def set_user_created_at(email: str, days_ago: int):
+    _safe_test_settings()
+    cleaned = (email or "").strip().lower()
+    if not cleaned:
+        raise SystemExit("Refusing to shift createdAt: --email is required.")
+    if days_ago is None or days_ago < 0:
+        raise SystemExit("Refusing to shift createdAt: --days-ago must be 0 or greater.")
+    db = get_database()
+    if db.name != E2E_TEST_DATABASE:
+        raise SystemExit(f"Refusing to modify unexpected database: {db.name}")
+    created_at = datetime.now(timezone.utc) - timedelta(days=days_ago)
+    result = db.users.update_one(
+        {"email": cleaned},
+        {"$set": {"createdAt": created_at, "updatedAt": datetime.now(timezone.utc)}},
+    )
+    if result.matched_count != 1:
+        raise SystemExit(f"Refusing to shift createdAt: no unique test user for {cleaned}.")
+    return {
+        "database": db.name,
+        "email": cleaned,
+        "daysAgo": days_ago,
+        "createdAt": created_at.isoformat(),
+    }
+
+
 def preflight():
     settings, emulator_host = _safe_test_settings()
     return {
@@ -185,13 +273,21 @@ def preflight():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Prepare isolated CSS Rehbar E2E test data.")
-    parser.add_argument("action", choices=["preflight", "reset", "users"])
+    parser.add_argument(
+        "action", choices=["preflight", "reset", "users", "seed-tests", "set-created-at"]
+    )
+    parser.add_argument("--email", default="")
+    parser.add_argument("--days-ago", type=int, default=None)
     args = parser.parse_args(argv)
 
     if args.action == "preflight":
         payload = preflight()
     elif args.action == "reset":
         payload = reset_database()
+    elif args.action == "seed-tests":
+        payload = seed_test_mcqs()
+    elif args.action == "set-created-at":
+        payload = set_user_created_at(args.email, args.days_ago)
     else:
         payload = create_test_users()
     print(json.dumps(payload))

@@ -11,9 +11,12 @@ from app.api.curriculum import router as curriculum_router
 from app.api.health import router as health_router
 from app.api.me import router as me_router
 from app.api.notebook import router as notebook_router
+from app.api.past_papers import router as past_papers_router
 from app.api.study_plan import router as study_plan_router
+from app.api.tests import router as tests_router
 from app.config import Settings, get_settings
 from app.errors import AppError, error_body
+from app.services.rate_limit import enforce_rate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +90,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if docs_enabled else None,
     )
     app.state.settings = settings
+
+    @app.middleware("http")
+    async def guard_request(request: Request, call_next):
+        is_pdf_upload = (
+            request.method == "POST"
+            and request.url.path.rstrip("/") == "/api/admin/past-papers"
+        )
+
+        if settings.rate_limit_enabled and request.url.path.startswith("/api/"):
+            forwarded = request.headers.get("x-forwarded-for", "")
+            client_ip = forwarded.split(",")[0].strip()
+            if not client_ip:
+                client_ip = request.client.host if request.client else "unknown"
+            if is_pdf_upload:
+                bucket, spec = "admin-upload", settings.rate_limit_admin_upload
+            elif request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                bucket, spec = "write", settings.rate_limit_write
+            else:
+                bucket, spec = "default", settings.rate_limit_default
+            try:
+                enforce_rate_limit(f"{bucket}:{client_ip}", spec)
+            except AppError as exc:
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content=error_body(exc.code, exc.message, exc.details),
+                    headers={"Retry-After": "60"},
+                )
+
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            raw_length = request.headers.get("content-length")
+            if raw_length:
+                try:
+                    content_length = int(raw_length)
+                except ValueError:
+                    content_length = 0
+                max_body_bytes = MAX_REQUEST_BODY_BYTES
+                if is_pdf_upload:
+                    max_body_bytes = settings.max_pdf_bytes + 64 * 1024
+                if content_length > max_body_bytes:
+                    max_mb = settings.max_pdf_bytes / (1024 * 1024)
+                    message = (
+                        f"PDF is too large. Maximum allowed size is {max_mb:g} MB."
+                        if is_pdf_upload
+                        else "Request body is too large."
+                    )
+                    return JSONResponse(
+                        status_code=413,
+                        content=error_body("PAYLOAD_TOO_LARGE", message),
+                    )
+        return await call_next(request)
+
+    # Added last so CORS headers are present on middleware error responses (401/413/429).
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
@@ -95,25 +150,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["Authorization", "Content-Type"],
     )
 
-    @app.middleware("http")
-    async def limit_request_body_size(request: Request, call_next):
-        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            raw_length = request.headers.get("content-length")
-            if raw_length:
-                try:
-                    content_length = int(raw_length)
-                except ValueError:
-                    content_length = 0
-                if content_length > MAX_REQUEST_BODY_BYTES:
-                    return JSONResponse(
-                        status_code=413,
-                        content=error_body(
-                            "PAYLOAD_TOO_LARGE",
-                            "Request body is too large.",
-                        ),
-                    )
-        return await call_next(request)
-
     _register_exception_handlers(app)
     app.include_router(health_router, prefix="/api")
     app.include_router(me_router, prefix="/api")
@@ -121,6 +157,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(study_plan_router, prefix="/api")
     app.include_router(curriculum_router, prefix="/api")
     app.include_router(notebook_router, prefix="/api")
+    app.include_router(past_papers_router, prefix="/api")
+    app.include_router(tests_router, prefix="/api")
     return app
 
 

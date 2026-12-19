@@ -49,6 +49,17 @@ def ensure_indexes(db) -> None:
         [("uid", 1), ("itemId", 1)], unique=True, name="unique_user_bookmark"
     )
     db.curriculum_subjects.create_index("order", name="curriculum_order")
+    db.past_papers.create_index(
+        [("subject", 1), ("year", 1), ("uploadedAt", -1)], name="past_paper_filters"
+    )
+    db.admin_mcqs.create_index(
+        [("status", 1), ("createdAt", 1)], name="mcq_status_created"
+    )
+    db.exam_attempts.create_index("uid", name="exam_attempt_uid")
+    db.exam_attempts.create_index(
+        [("uid", 1), ("examType", 1), ("status", 1)], name="exam_attempt_user_type_status"
+    )
+    db.weak_areas.create_index("uid", unique=True, name="unique_weak_areas_uid")
     _indexes_initialized = True
 
 

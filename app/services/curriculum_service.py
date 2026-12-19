@@ -1,8 +1,89 @@
 import logging
+import re
 
 from app.data.curriculum_seed import CURRICULUM_SEED, CURRICULUM_SEED_KEY
+from app.data.subjects import find_subject_by_title
+from app.services.content_service import list_approved_mcqs
 
 logger = logging.getLogger(__name__)
+
+APPROVED_TOPIC_PREFIX = "approved-topic-"
+
+
+def _slugify(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (value or "").lower()).strip("-")
+    return slug or "subject"
+
+
+def _approved_topic(mcqs: list[dict]) -> dict:
+    return {
+        "id": "approved-topic-admin",
+        "title": "Approved Practice MCQs",
+        "lessons": [
+            {
+                "id": "approved-lesson-admin",
+                "title": "Admin-Approved Practice MCQs",
+                "duration": "5 min quiz",
+                "summary": "Practice questions reviewed and approved by the CSS Rehbar admin team.",
+                "keyPoints": [
+                    "Every question in this lesson was reviewed and approved before appearing for students.",
+                    "Questions cover the subject selected by the reviewing admin.",
+                ],
+                "quiz": [
+                    {
+                        "id": f"admin-{mcq['id']}",
+                        "prompt": mcq["prompt"],
+                        "options": mcq["options"],
+                        "correctIndex": mcq["correctIndex"],
+                        "explanation": (
+                            f"Correct answer: {mcq['options'][mcq['correctIndex']]}"
+                            if 0 <= mcq.get("correctIndex", -1) < len(mcq.get("options", []))
+                            else ""
+                        ),
+                    }
+                    for mcq in mcqs
+                ],
+            }
+        ],
+    }
+
+
+def _merge_approved_mcqs(subjects: list[dict], approved_mcqs: list[dict]) -> None:
+    grouped: dict[str, tuple[dict | None, list[dict]]] = {}
+    for mcq in approved_mcqs:
+        subject_title = mcq.get("subject") or ""
+        if subject_title not in grouped:
+            grouped[subject_title] = (find_subject_by_title(subject_title), [])
+        grouped[subject_title][1].append(mcq)
+
+    for subject_title, (subject_record, mcqs) in grouped.items():
+        if not mcqs:
+            continue
+        slug = _slugify(subject_title)
+        target_id = subject_record["id"] if subject_record else f"admin-subject-{slug}"
+        target = next((subject for subject in subjects if subject["id"] == target_id), None)
+        if target is None:
+            target = {
+                "id": f"admin-subject-{slug}",
+                "code": (subject_record or {}).get("code") or "ADMIN",
+                "title": subject_title,
+                "topics": [],
+            }
+            subjects.append(target)
+        topic_id = f"{APPROVED_TOPIC_PREFIX}{slug}"
+        topic = next((item for item in target["topics"] if item.get("id") == topic_id), None)
+        if topic is None:
+            topic = {**_approved_topic([]), "id": topic_id}
+            target["topics"].append(topic)
+        lesson = topic["lessons"][0]
+        existing_ids = {question.get("id") for question in lesson["quiz"]}
+        for mcq in mcqs:
+            question_id = f"admin-{mcq['id']}"
+            if question_id not in existing_ids:
+                lesson["quiz"].append(
+                    _approved_topic([mcq])["lessons"][0]["quiz"][0]
+                )
+                existing_ids.add(question_id)
 
 
 def seed_curriculum(db) -> dict:
@@ -51,4 +132,5 @@ def list_curriculum(db) -> list[dict]:
             "topics": document.get("topics") if isinstance(document.get("topics"), list) else [],
         }
         subjects.append(subject)
+    _merge_approved_mcqs(subjects, list_approved_mcqs(db))
     return subjects

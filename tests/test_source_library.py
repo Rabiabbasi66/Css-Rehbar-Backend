@@ -431,3 +431,44 @@ def test_match_respects_subject_and_scope(tmp_path):
     assert match["production_relevant"] == 1
     assert match["personal"] == 1
     assert cov._depth(match) == "ok"
+
+
+def test_fetch_source_copies_optional_fields(monkeypatch, tmp_path):
+    """archiveTimestamp/scheme/year/tier pass through to the record."""
+    import scripts.build_source_library as lib
+
+    monkeypatch.setattr(lib, "RAW_DIR", tmp_path)
+    monkeypatch.setattr(lib, "_robots_allows", lambda url: (True, "ok"))
+    monkeypatch.setattr(lib.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        lib, "_http_get",
+        lambda url: (200, b"not a pdf or html", "text/plain"),
+    )
+    cand = {
+        "id": "x-archive", "subject": "CSS Administration",
+        "title": "t", "url": "https://example.com/x.pdf",
+        "decision_hint": "allowed",
+        "archiveTimestamp": "20141023012309",
+        "scheme": "CE-2010", "year": "2010", "tier": "syllabus",
+    }
+    rec = lib.fetch_source(cand, pause=0)
+    assert rec["archiveTimestamp"] == "20141023012309"
+    assert rec["scheme"] == "CE-2010" and rec["year"] == "2010"
+    assert rec["tier"] == "syllabus"
+
+
+def test_pipeline_tables_syllabus_rows_filters(tmp_path, monkeypatch):
+    import scripts.pipeline_tables as pt
+
+    recs = [
+        {"subject": "CSS Administration", "tier": "syllabus",
+         "scheme": "CE-2010", "year": "2010", "title": "s",
+         "decision": "allowed", "url": "u"},
+        {"subject": "Pakistan Affairs", "tier": "",
+         "title": "no tier -> excluded", "decision": "allowed"},
+        {"subject": "CSS Administration", "tier": "rules",
+         "scheme": "CE-2014", "title": "r", "decision": "allowed"},
+    ]
+    rows = pt._syllabus_rows(recs)
+    assert len(rows) == 2
+    assert {r["tier"] for r in rows} == {"syllabus", "rules"}

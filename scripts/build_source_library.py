@@ -133,7 +133,37 @@ VERIFIED_LICENCES = {
         "commercialUse": "yes",
         "shareAlike": "no",
     },
+    # NASA media usage guidelines (nasa.gov/nasa-brand-center/images-and-
+    # media/, checked 2026-12-20): "NASA content ... generally are not
+    # subject to copyright in the United States. You may use this material
+    # for educational or informational purposes." The solar-system page
+    # embeds third-party image credits containing "CC BY-NC" — a page-text
+    # sniff false positive that must not downgrade the NASA source.
+    "gsa-nasa-solar-system": {
+        "licence": "NASA media usage guidelines (US Gov work)",
+        "licenceUrl": "https://www.nasa.gov/nasa-brand-center/images-and-media/",
+        "checked": "2026-12-20",
+        "commercialUse": "unknown",
+        "shareAlike": "unknown",
+    },
+    "gsa-nasa-earth": {
+        "licence": "NASA media usage guidelines (US Gov work)",
+        "licenceUrl": "https://www.nasa.gov/nasa-brand-center/images-and-media/",
+        "checked": "2026-12-20",
+        "commercialUse": "unknown",
+        "shareAlike": "unknown",
+    },
 }
+
+# Optional candidate keys copied verbatim into the library record (used for
+# archive.org captures: the snapshot timestamp is part of the citation).
+_OPTIONAL_FIELDS = (
+    "archiveTimestamp",
+    "archiveOriginalUrl",
+    "scheme",
+    "year",
+    "tier",
+)
 
 # Maps a canonical licence name to (commercial_use, share_alike).
 _LICENCE_FLAGS = {
@@ -400,6 +430,417 @@ CANDIDATES: list[dict] = [
         "decision_hint": "skipped",
         "reason_hint": "Login/document-sharing site — not allowed.",
     },
+    # ---- csspastpapers.pk — terms check (NOT downloaded) -------------------
+    {
+        "id": "thirdparty-csspastpapers-pk",
+        "subject": "CSS Administration",
+        "title": "csspastpapers.pk — CSS past papers archive (terms reviewed)",
+        "url": "https://csspastpapers.pk/",
+        "publisher": "CSS Past Papers (third party)",
+        "licence_hint": "no licence granted; site claims fair use for its own republication",
+        "decision_hint": "skipped",
+        "reason_hint": (
+            "robots.txt allows content paths, but the Disclaimer only claims "
+            "fair use for the site's own republication of FPSC papers and "
+            "grants no licence for copying or automated download. Automated "
+            "download therefore NOT performed; papers listed for manual fetch "
+            "in data/sources/reports/."
+        ),
+    },
+    # ---- FPSC official: MPT + publications (current site) ------------------
+    {
+        "id": "fpsc-mpt-syllabus",
+        "subject": "CSS Administration",
+        "title": "FPSC MPT Syllabus (MCQ-Based Preliminary Test)",
+        "url": "https://www.fpsc.gov.pk/uploads/syllabus/1767073666057_MPT-Syllabus.pdf",
+        "publisher": "Federal Public Service Commission",
+        "licence_hint": "government publication",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official MPT syllabus PDF via /api/syllabus?category=CSS_MPT.",
+        "scheme": "MPT",
+    },
+    {
+        "id": "fpsc-mpt-rules",
+        "subject": "CSS Administration",
+        "title": "FPSC MPT Rules (S.R.O. 1516(I)/2021 amending CSS CE Rules)",
+        "url": "https://www.fpsc.gov.pk/uploads/content/1785754052817_MPT_Rules.pdf",
+        "publisher": "Federal Public Service Commission",
+        "licence_hint": "government publication",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official MPT rules PDF linked from FPSC MPT Rules page.",
+        "scheme": "MPT",
+    },
+    {
+        "id": "fpsc-mpt-ce2027-notice",
+        "subject": "CSS Administration",
+        "title": "FPSC Public Notice — MPT for CSS CE-2027",
+        "url": "https://www.fpsc.gov.pk/uploads/content/1785753970885_MPT_CE-2027.pdf",
+        "publisher": "Federal Public Service Commission",
+        "licence_hint": "government publication",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official MPT notice PDF linked from FPSC MPT page.",
+        "scheme": "MPT",
+        "year": "2027",
+    },
+    {
+        "id": "fpsc-annual-report-2023",
+        "subject": "CSS Administration",
+        "title": "FPSC Annual Report 2023",
+        "url": "https://www.fpsc.gov.pk/uploads/publications/1773723345940_Annual-Report-2023.pdf",
+        "publisher": "Federal Public Service Commission",
+        "licence_hint": "government publication",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official annual report via /api/publications (5.7 MB).",
+        "year": "2023",
+        "tier": "publication",
+    },
+    {
+        "id": "fpsc-annual-report-2017",
+        "subject": "CSS Administration",
+        "title": "FPSC Annual Report 2017",
+        "url": "https://www.fpsc.gov.pk/uploads/publications/1767173555248_Annual_Report_2017.pdf",
+        "publisher": "Federal Public Service Commission",
+        "licence_hint": "government publication",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official annual report via /api/publications (7.9 MB).",
+        "year": "2017",
+        "tier": "publication",
+    },
+    {
+        "id": "fpsc-bulletin-64",
+        "subject": "CSS Administration",
+        "title": "FPSC News Bulletin 64th Edition",
+        "url": "https://www.fpsc.gov.pk/uploads/publications/1767013549631_2025-08-15-08-21-24-FPSC-News-Bulliten-64th-Edtion.pdf",
+        "publisher": "Federal Public Service Commission",
+        "licence_hint": "government publication",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official bulletin via /api/publications.",
+        "tier": "publication",
+    },
+    {
+        "id": "fpsc-annual-report-2018-2022",
+        "subject": "CSS Administration",
+        "title": "FPSC Annual Reports 2018–2022 (too large to fetch)",
+        "url": "https://www.fpsc.gov.pk/api/publications",
+        "publisher": "Federal Public Service Commission",
+        "licence_hint": "government publication",
+        "official": True,
+        "decision_hint": "skipped",
+        "reason_hint": (
+            "Official reports exist on /api/publications but are 78–206 MB "
+            "each, above the 8 MB fetch cap; recorded for manual download."
+        ),
+        "year": "2018-2022",
+        "tier": "publication",
+    },
+    # ---- web.archive.org captures of pre-2016 FPSC documents --------------
+    {
+        "id": "fpsc-archive-syllabus-2010",
+        "subject": "CSS Administration",
+        "title": "CSS Rules and Syllabus 2010 (archived FPSC PDF)",
+        "url": "https://web.archive.org/web/20141023012309id_/http://www.fpsc.gov.pk/icms/admin/documents/forms/Css%20Rules%20and%20Syllabus%202010.pdf",
+        "publisher": "Federal Public Service Commission (via Internet Archive)",
+        "licence_hint": "government publication (archived)",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Pre-2016 official syllabus; CDX capture 2014-10-23.",
+        "archiveTimestamp": "20141023012309",
+        "archiveOriginalUrl": "http://www.fpsc.gov.pk/icms/admin/documents/forms/Css%20Rules%20and%20Syllabus%202010.pdf",
+        "scheme": "CE-2010",
+        "year": "2010",
+        "tier": "syllabus",
+    },
+    {
+        "id": "fpsc-archive-syllabus-ce2012",
+        "subject": "CSS Administration",
+        "title": "CE-2012 Rules and Syllabus (archived FPSC PDF)",
+        "url": "https://web.archive.org/web/20120131025609id_/http://fpsc.gov.pk/icms/admin/documents/forms/CE-2012-Rules_and_Syllabus.pdf",
+        "publisher": "Federal Public Service Commission (via Internet Archive)",
+        "licence_hint": "government publication (archived)",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Pre-2016 official syllabus; CDX capture 2012-01-31.",
+        "archiveTimestamp": "20120131025609",
+        "archiveOriginalUrl": "http://fpsc.gov.pk/icms/admin/documents/forms/CE-2012-Rules_and_Syllabus.pdf",
+        "scheme": "CE-2012",
+        "year": "2012",
+        "tier": "syllabus",
+    },
+    {
+        "id": "fpsc-archive-syllabus-ce2014",
+        "subject": "CSS Administration",
+        "title": "CE-2014 Syllabus (archived FPSC PDF)",
+        "url": "https://web.archive.org/web/20131126014419id_/http://www.fpsc.gov.pk/icms/admin/file/CE-2014%20Syllabus.pdf",
+        "publisher": "Federal Public Service Commission (via Internet Archive)",
+        "licence_hint": "government publication (archived)",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Pre-2016 official syllabus; CDX capture 2013-11-26.",
+        "archiveTimestamp": "20131126014419",
+        "archiveOriginalUrl": "http://www.fpsc.gov.pk/icms/admin/file/CE-2014%20Syllabus.pdf",
+        "scheme": "CE-2014",
+        "year": "2014",
+        "tier": "syllabus",
+    },
+    {
+        "id": "fpsc-archive-syllabus-ce2015",
+        "subject": "CSS Administration",
+        "title": "CE-2015 Syllabus (updated, archived FPSC PDF)",
+        "url": "https://web.archive.org/web/20140801064254id_/http://www.fpsc.gov.pk/icms/admin/file/CE-15-Syllabus-updated.pdf",
+        "publisher": "Federal Public Service Commission (via Internet Archive)",
+        "licence_hint": "government publication (archived)",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Pre-2016 official syllabus; CDX capture 2014-08-01.",
+        "archiveTimestamp": "20140801064254",
+        "archiveOriginalUrl": "http://www.fpsc.gov.pk/icms/admin/file/CE-15-Syllabus-updated.pdf",
+        "scheme": "CE-2015",
+        "year": "2015",
+        "tier": "syllabus",
+    },
+    {
+        "id": "fpsc-archive-rules-ce2014",
+        "subject": "CSS Administration",
+        "title": "CE Rules 2014 (revised, archived FPSC PDF)",
+        "url": "https://web.archive.org/web/20131008045129id_/http://www.fpsc.gov.pk/icms/admin/file/CE-Rules-2014-revised-03-10-2013.pdf",
+        "publisher": "Federal Public Service Commission (via Internet Archive)",
+        "licence_hint": "government publication (archived)",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Pre-2016 exam rules; CDX capture 2013-10-08.",
+        "archiveTimestamp": "20131008045129",
+        "archiveOriginalUrl": "http://www.fpsc.gov.pk/icms/admin/file/CE-Rules-2014-revised-03-10-2013.pdf",
+        "scheme": "CE-2014",
+        "year": "2014",
+        "tier": "rules",
+    },
+    {
+        "id": "fpsc-archive-result-css2011",
+        "subject": "CSS Administration",
+        "title": "CSS 2011 Final Result Press Note (archived)",
+        "url": "https://web.archive.org/web/20120611202609id_/http://www.fpsc.gov.pk/icms/admin/file/CSS%202011%20Final%20Result%20Press%20Note.pdf",
+        "publisher": "Federal Public Service Commission (via Internet Archive)",
+        "licence_hint": "government publication (archived)",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official result press note; CDX capture 2012-06-11.",
+        "archiveTimestamp": "20120611202609",
+        "archiveOriginalUrl": "http://www.fpsc.gov.pk/icms/admin/file/CSS%202011%20Final%20Result%20Press%20Note.pdf",
+        "scheme": "CSS-2011",
+        "year": "2011",
+        "tier": "result",
+    },
+    {
+        "id": "fpsc-archive-result-ce2012",
+        "subject": "CSS Administration",
+        "title": "CE-2012 Final Result Press Note — Meritwise (archived)",
+        "url": "https://web.archive.org/web/20130611201803id_/http://www.fpsc.gov.pk/icms/admin/file/Press%20Note%20CE-2012%20final%20result%20-%20Meritwise.pdf",
+        "publisher": "Federal Public Service Commission (via Internet Archive)",
+        "licence_hint": "government publication (archived)",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official merit list press note; CDX capture 2013-06-11.",
+        "archiveTimestamp": "20130611201803",
+        "archiveOriginalUrl": "http://www.fpsc.gov.pk/icms/admin/file/Press%20Note%20CE-2012%20final%20result%20-%20Meritwise.pdf",
+        "scheme": "CE-2012",
+        "year": "2012",
+        "tier": "result",
+    },
+    {
+        "id": "fpsc-archive-notice-ce2015",
+        "subject": "CSS Administration",
+        "title": "CE-2015 Public Notice (archived FPSC PDF)",
+        "url": "https://web.archive.org/web/20140912065412id_/http://www.fpsc.gov.pk/icms/admin/file/CE-15-Public%20Notice.pdf",
+        "publisher": "Federal Public Service Commission (via Internet Archive)",
+        "licence_hint": "government publication (archived)",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official advertisement notice; CDX capture 2014-09-12.",
+        "archiveTimestamp": "20140912065412",
+        "archiveOriginalUrl": "http://www.fpsc.gov.pk/icms/admin/file/CE-15-Public%20Notice.pdf",
+        "scheme": "CE-2015",
+        "year": "2015",
+        "tier": "notice",
+    },
+    # ---- GSA: production_ok US-government + CC BY / public domain ---------
+    {
+        "id": "gsa-nasa-solar-system",
+        "subject": "General Science & Ability",
+        "title": "NASA Science — Solar System Exploration",
+        "url": "https://science.nasa.gov/solar-system/",
+        "publisher": "NASA",
+        "licence_hint": (
+            "NASA media usage guidelines: NASA content generally not subject "
+            "to copyright in the United States; free for educational/"
+            "informational use with acknowledgment"
+        ),
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "US government space-science pages; covers physical sciences topic.",
+    },
+    {
+        "id": "gsa-nasa-earth",
+        "subject": "General Science & Ability",
+        "title": "NASA Science — Earth",
+        "url": "https://science.nasa.gov/earth/",
+        "publisher": "NASA",
+        "licence_hint": (
+            "NASA media usage guidelines: NASA content generally not subject "
+            "to copyright in the United States; free for educational/"
+            "informational use with acknowledgment"
+        ),
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "US government earth-science pages; atmosphere/environment topics.",
+    },
+    {
+        "id": "gsa-medlineplus-health",
+        "subject": "General Science & Ability",
+        "title": "MedlinePlus — Health Topics (NLM/NIH)",
+        "url": "https://medlineplus.gov/healthtopics.html",
+        "publisher": "U.S. National Library of Medicine",
+        "licence_hint": (
+            "public domain — medlineplus.gov/copyright.html: 'Content on "
+            "MedlinePlus is in the public domain (not copyrighted)'"
+        ),
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain health/science reference; biological sciences.",
+    },
+    {
+        "id": "gsa-medlineplus-anatomy",
+        "subject": "General Science & Ability",
+        "title": "MedlinePlus — Anatomy (NLM/NIH)",
+        "url": "https://medlineplus.gov/anatomy.html",
+        "publisher": "U.S. National Library of Medicine",
+        "licence_hint": (
+            "public domain — medlineplus.gov/copyright.html: 'Content on "
+            "MedlinePlus is in the public domain (not copyrighted)'"
+        ),
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain anatomy reference; cell/structure topics.",
+    },
+    {
+        "id": "gsa-medlineplus-genetics",
+        "subject": "General Science & Ability",
+        "title": "MedlinePlus — Genetics (NLM/NIH)",
+        "url": "https://medlineplus.gov/genetics/",
+        "publisher": "U.S. National Library of Medicine",
+        "licence_hint": (
+            "public domain — medlineplus.gov/copyright.html: 'Content on "
+            "MedlinePlus is in the public domain (not copyrighted)'"
+        ),
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain genetics reference; basis of life topics.",
+    },
+    {
+        "id": "gsa-medlineplus-nutrition",
+        "subject": "General Science & Ability",
+        "title": "MedlinePlus — Nutrition (NLM/NIH)",
+        "url": "https://medlineplus.gov/nutrition.html",
+        "publisher": "U.S. National Library of Medicine",
+        "licence_hint": (
+            "public domain — medlineplus.gov/copyright.html: 'Content on "
+            "MedlinePlus is in the public domain (not copyrighted)'"
+        ),
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain nutrition reference; vitamins/minerals/fats topics.",
+    },
+    {
+        "id": "gsa-epa-topics",
+        "subject": "General Science & Ability",
+        "title": "U.S. EPA — Environmental Topics",
+        "url": "https://www.epa.gov/environmental-topics",
+        "publisher": "U.S. Environmental Protection Agency",
+        "licence_hint": "US government work",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official EPA topic pages; atmosphere/hydrosphere topics.",
+    },
+    {
+        "id": "gsa-nist-itl",
+        "subject": "General Science & Ability",
+        "title": "NIST — Information Technology Laboratory",
+        "url": "https://www.nist.gov/itl",
+        "publisher": "National Institute of Standards and Technology",
+        "licence_hint": (
+            "US government work — nist.gov/copyrights: NIST software not "
+            "subject to copyright protection within the United States"
+        ),
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official NIST IT pages; computer fundamentals topic.",
+    },
+    {
+        "id": "gsa-openstax-precalculus",
+        "subject": "General Science & Ability",
+        "title": "OpenStax Precalculus 2e (quantitative ability)",
+        "url": "https://openstax.org/books/precalculus/pages/1-introduction-to-functions",
+        "publisher": "OpenStax / Rice University",
+        "licence_hint": "CC BY 4.0",
+        "decision_hint": "allowed",
+        "reason_hint": "CC BY — free for production with attribution; supports quantitative reasoning.",
+    },
+    {
+        "id": "gsa-openstax-statistics",
+        "subject": "General Science & Ability",
+        "title": "OpenStax Introductory Statistics (quantitative ability)",
+        "url": "https://openstax.org/books/introductory-statistics/pages/1-introduction",
+        "publisher": "OpenStax / Rice University",
+        "licence_hint": "CC BY 4.0",
+        "decision_hint": "allowed",
+        "reason_hint": "CC BY — free for production with attribution; supports quantitative reasoning.",
+    },
+    {
+        "id": "gsa-gutenberg-mill-logic",
+        "subject": "General Science & Ability",
+        "title": "A System of Logic — John Stuart Mill (Gutenberg)",
+        "url": "https://www.gutenberg.org/files/35420/35420-0.txt",
+        "publisher": "Project Gutenberg",
+        "licence_hint": "public domain (Project Gutenberg ebook 35420)",
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain logic text; logical/analytical reasoning topic.",
+    },
+    # ---- Precis & Composition: public-domain grammar/usage (Gutenberg) ----
+    {
+        "id": "precis-gutenberg-king-english",
+        "subject": "English Precis & Composition",
+        "title": "The King's English — H.W. & F.G. Fowler (Gutenberg)",
+        "url": "https://www.gutenberg.org/files/75439/75439-0.txt",
+        "publisher": "Project Gutenberg",
+        "licence_hint": "public domain in the USA (Project Gutenberg ebook 75439)",
+        "decision_hint": "allowed",
+        "reason_hint": "PD usage guide; confusable words, grammar, sentence correction.",
+    },
+    {
+        "id": "precis-gutenberg-devlin",
+        "subject": "English Precis & Composition",
+        "title": "How to Speak and Write Correctly — Joseph Devlin (Gutenberg)",
+        "url": "https://www.gutenberg.org/files/6409/6409.txt",
+        "publisher": "Project Gutenberg",
+        "licence_hint": "public domain (Project Gutenberg ebook 6409)",
+        "decision_hint": "allowed",
+        "reason_hint": "PD usage manual; grammar, vocabulary, sentence correction.",
+    },
+    {
+        "id": "precis-gutenberg-wood",
+        "subject": "English Precis & Composition",
+        "title": "Practical Grammar and Composition — Thomas Wood (Gutenberg)",
+        "url": "https://www.gutenberg.org/files/22577/22577.txt",
+        "publisher": "Project Gutenberg",
+        "licence_hint": "public domain (Project Gutenberg ebook 22577)",
+        "decision_hint": "allowed",
+        "reason_hint": "PD grammar + composition text; precis-style writing topic.",
+    },
 ]
 
 # ---------------------------------------------------------------------------
@@ -646,6 +1087,9 @@ def fetch_source(candidate: dict, pause: float = REQUEST_PAUSE_SECONDS) -> dict:
         "error": "",
         "robots": "",
     }
+    for key in _OPTIONAL_FIELDS:
+        if candidate.get(key):
+            record[key] = candidate[key]
     if record["decision"] == "skipped":
         record["fetched"] = False
         record["reason"] = record["reason"] or "Skipped by policy."

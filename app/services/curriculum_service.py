@@ -162,6 +162,63 @@ def _merge_syllabus_drafts(db, subjects: list[dict]) -> None:
             existing_ids.add(draft["id"])
 
 
+STUDY_NOTES_COLLECTION = "study_notes"
+
+
+def _merge_study_notes(db, subjects: list[dict]) -> None:
+    """Append AI-drafted study notes to their syllabus draft topics.
+
+    Read-time merge only — ``curriculum_subjects`` is never written, so
+    reseeding cannot wipe drafts. Notes with ``status: "not_found"`` are
+    shown as honest gaps; ``ai_draft`` notes carry citations.
+    """
+    try:
+        notes = list(db[STUDY_NOTES_COLLECTION].find({}).sort("_id", 1))
+    except Exception:
+        logger.exception("Failed to load study notes")
+        return
+    if not notes:
+        return
+    by_topic = {note.get("topicId"): note for note in notes}
+    for subject in subjects:
+        for topic in subject.get("topics", []):
+            topic_id = (topic.get("id") or "").removeprefix(SYLLABUS_TOPIC_PREFIX)
+            note = by_topic.get(topic_id)
+            if note is None:
+                continue
+            lesson_id = f"note-{topic_id}"
+            lessons = topic.setdefault("lessons", [])
+            if any(l.get("id") == lesson_id for l in lessons):
+                continue
+            if note.get("status") == "ai_draft":
+                citations = ", ".join(
+                    c.get("title") or c.get("url") or ""
+                    for c in (note.get("citations") or [])[:4]
+                )
+                suffix = f" — sources: {citations}" if citations else ""
+                lessons.append(
+                    {
+                        "id": lesson_id,
+                        "title": f"AI draft notes — {note.get('topicTitle') or topic.get('title')}",
+                        "duration": "ai_draft",
+                        "summary": (note.get("body") or "")[:2000] + suffix,
+                        "keyPoints": list(note.get("keyPoints") or []),
+                        "quiz": [],
+                    }
+                )
+            else:
+                lessons.append(
+                    {
+                        "id": lesson_id,
+                        "title": f"Study notes — {note.get('topicTitle') or topic.get('title')}",
+                        "duration": "not found",
+                        "summary": "No allowed free source covers this topic yet — marked 'not found' rather than guessed.",
+                        "keyPoints": [],
+                        "quiz": [],
+                    }
+                )
+
+
 def seed_curriculum(db) -> dict:
     """Upsert the default curriculum into MongoDB without touching other subjects."""
     upserted = 0
@@ -210,4 +267,5 @@ def list_curriculum(db) -> list[dict]:
         subjects.append(subject)
     _merge_approved_mcqs(subjects, list_approved_mcqs(db))
     _merge_syllabus_drafts(db, subjects)
+    _merge_study_notes(db, subjects)
     return subjects

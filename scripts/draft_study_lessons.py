@@ -1,0 +1,354 @@
+"""Draft study lessons per syllabus topic from the allowed source library.
+
+For every ``syllabus_topics`` doc (official FPSC syllabus outline) the
+script:
+
+1. finds allowed sources for the subject in ``data/sources/library.jsonl``
+   (decision ``allowed`` + fetched text in ``data/sources/raw/``);
+2. extracts the most relevant excerpts for the topic;
+3. calls Gemini to draft a lesson **in its own words with citations** —
+   exact quotes only for laws — and stores it in the ``study_notes``
+   collection with ``status: "ai_draft"``;
+4. marks religious subjects ``needsScholarReview: true``;
+5. stores ``status: "not_found"`` when no allowed source covers the topic
+   (nothing is invented).
+
+Idempotent: ``_id`` is deterministic (``note-<topicId>``), so re-running
+upserts. ``--subject`` limits the run (repeatable); ``--dry-run`` prints
+how many Gemini calls are needed; the daily call cap in settings applies.
+
+This script NEVER writes to ``past_questions``.
+
+Run from the project root:
+    backend/.venv/Scripts/python.exe backend/scripts/draft_study_lessons.py --subject "Pakistan Affairs" --dry-run
+    backend/.venv/Scripts/python.exe backend/scripts/draft_study_lessons.py --subject "Pakistan Affairs"
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = BACKEND_DIR.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.config import get_settings  # noqa: E402
+from app.services.gemini_client import GeminiError, draft_lesson  # noqa: E402
+from app.services.syllabus_topics import (  # noqa: E402
+    SYLLABUS_TOPICS_COLLECTION,
+    topic_keywords,
+)
+from scripts.pipeline_lib import record_progress, utcnow_iso  # noqa: E402
+
+SOURCES_DIR = REPO_ROOT / "data" / "sources"
+LIBRARY_PATH = SOURCES_DIR / "library.jsonl"
+RAW_DIR = SOURCES_DIR / "raw"
+
+STUDY_NOTES_COLLECTION = "study_notes"
+LESSON_STATE_ID = "ai-lesson-drafting"
+
+# Subjects whose content requires a human scholar before student use.
+SCHOLAR_REVIEW_SUBJECTS = frozenset(
+    {
+        "Islamic Studies / Ethics",
+        "Islamic History & Culture",
+        "Muslim Law & Jurisprudence",
+    }
+)
+
+EXCERPT_CHARS = 6000
+MAX_SOURCES_PER_TOPIC = 3
+MAX_EXCERPT_CANDIDATES = 8
+_STOP = frozenset(
+    "the and for with from that this its are was were has have had not but all any can will would should into over under between through about against during each other such than then them they there these those what when where which while who whom why how also been being does did done only very just more most some same both few own off out per via etc or of in on at to by as is it be an a no so".split()
+)
+_WORD = re.compile(r"[a-z][a-z0-9]+", re.I)
+
+
+def load_library(path: Path = LIBRARY_PATH) -> list[dict]:
+    records = []
+    if not path.is_file():
+        return records
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if rec.get("decision") == "allowed" and rec.get("fetched"):
+            records.append(rec)
+    return records
+
+
+def _keywords_for(topic: dict) -> list[str]:
+    words = [w.lower() for w in _WORD.findall(topic.get("title") or "")]
+    words += [
+        w.lower()
+        for w in _WORD.findall((topic.get("text") or "")[:400])
+    ]
+    out = []
+    for w in words:
+        if len(w) < 4 or w in _STOP or w in out:
+            continue
+        out.append(w)
+        if len(out) >= 12:
+            break
+    return out
+
+
+def source_excerpt(text: str, keywords: list[str], max_chars: int = EXCERPT_CHARS) -> str:
+    """Return the most keyword-dense window of ``text`` (cheap relevance)."""
+    if not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    lowered = text.lower()
+    # Score each ~2000-char window by keyword hits; keep the best window and
+    # merge neighbours if they also score.
+    window = 2000
+    best_start, best_score = 0, -1
+    for start in range(0, len(text) - window + 1, window // 2):
+        chunk = lowered[start : start + window]
+        score = sum(chunk.count(kw) for kw in keywords)
+        if score > best_score:
+            best_score, best_start = score, start
+    lo = max(0, best_start - window // 2)
+    hi = min(len(text), best_start + window * 2)
+    return text[lo:hi].strip()[:max_chars]
+
+
+def pick_sources(
+    topic: dict, sources: list[dict], raw_dir: Path = RAW_DIR
+) -> list[dict]:
+    """Return up to MAX_SOURCES_PER_TOPIC source dicts with excerpts."""
+    subject = topic.get("subject") or ""
+    keywords = _keywords_for(topic)
+    candidates = [s for s in sources if s.get("subject") == subject]
+    scored = []
+    for src in candidates:
+        saved = src.get("savedAs") or ""
+        path = raw_dir / saved if saved else None
+        if path is None or not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        excerpt = source_excerpt(text, keywords)
+        if not excerpt:
+            continue
+        score = sum(excerpt.lower().count(kw) for kw in keywords)
+        scored.append((score, src, excerpt))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [
+        {
+            "id": src["id"],
+            "title": src.get("title") or "",
+            "publisher": src.get("publisher") or "",
+            "url": src.get("url") or "",
+            "text": excerpt,
+        }
+        for _score, src, excerpt in scored[:MAX_SOURCES_PER_TOPIC]
+    ]
+
+
+def _lesson_state(db) -> dict:
+    today = datetime.now(timezone.utc).date().isoformat()
+    collection = db["pipeline_state"]
+    doc = collection.find_one({"_id": LESSON_STATE_ID})
+    if not doc or doc.get("day") != today:
+        doc = {"_id": LESSON_STATE_ID, "day": today, "calls": 0}
+        collection.replace_one({"_id": LESSON_STATE_ID}, doc, upsert=True)
+    return doc
+
+
+def _bump_calls(db, doc: dict) -> None:
+    doc["calls"] = int(doc.get("calls") or 0) + 1
+    db["pipeline_state"].replace_one({"_id": LESSON_STATE_ID}, doc)
+
+
+def _note_doc(topic: dict, payload: dict | None, *, insufficient: bool, model: str) -> dict:
+    topic_id = topic.get("_id") or topic.get("id")
+    now = datetime.now(timezone.utc)
+    citations = []
+    seen = set()
+    for cite in (payload or {}).get("citations") or []:
+        if not isinstance(cite, dict):
+            continue
+        sid = str(cite.get("source_id") or "")
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        citations.append(
+            {
+                "sourceId": sid,
+                "title": str(cite.get("title") or "")[:300],
+                "url": str(cite.get("url") or "")[:1000],
+            }
+        )
+    body = str((payload or {}).get("body") or "").strip()
+    key_points = [
+        str(p).strip()[:400]
+        for p in ((payload or {}).get("keyPoints") or [])
+        if str(p).strip()
+    ][:8]
+    subject = topic.get("subject") or ""
+    return {
+        "_id": f"note-{topic_id}",
+        "topicId": topic_id,
+        "subject": subject,
+        "paper": topic.get("paper") or "",
+        "topicNumber": topic.get("topicNumber") or "",
+        "topicTitle": topic.get("title") or "",
+        "status": "not_found" if insufficient or not body else "ai_draft",
+        "needsScholarReview": subject in SCHOLAR_REVIEW_SUBJECTS,
+        "title": str((payload or {}).get("title") or topic.get("title") or "")[:300],
+        "body": body[:12000],
+        "keyPoints": key_points,
+        "citations": citations,
+        "model": model,
+        "createdAt": now,
+        "updatedAt": now,
+    }
+
+
+def run(args) -> dict:
+    from app.db import close_client, get_database
+
+    settings = get_settings()
+    db = get_database()
+    query: dict = {"kind": "topic"}
+    if args.subject:
+        query["subject"] = {"$in": args.subject}
+    topics = list(db[SYLLABUS_TOPICS_COLLECTION].find(query).sort("_id", 1))
+    notes = db[STUDY_NOTES_COLLECTION]
+    existing_ids = set()
+    if not args.refresh:
+        existing_ids = {
+            d["_id"]
+            for d in notes.find({}, {"_id": 1})
+        }
+
+    sources = load_library()
+    state = _lesson_state(db)
+    cap = settings.gemini_daily_call_cap
+    pause = settings.gemini_request_pause_seconds
+    api_key = settings.gemini_api_key.get_secret_value().strip()
+
+    summary = {
+        "dryRun": bool(args.dry_run),
+        "topics": len(topics),
+        "allowedSources": len(sources),
+        "alreadyDrafted": 0,
+        "noSource": 0,
+        "callsNeeded": 0,
+        "callsUsed": 0,
+        "drafted": 0,
+        "notFound": 0,
+        "failed": 0,
+        "stoppedByCap": False,
+        "geminiConfigured": bool(api_key),
+    }
+
+    for topic in topics:
+        topic_id = topic.get("_id") or topic.get("id")
+        note_id = f"note-{topic_id}"
+        if note_id in existing_ids:
+            summary["alreadyDrafted"] += 1
+            continue
+        picked = pick_sources(topic, sources)
+        if not picked:
+            summary["noSource"] += 1
+            if not args.dry_run:
+                notes.replace_one(
+                    {"_id": note_id},
+                    _note_doc(topic, None, insufficient=True, model=""),
+                    upsert=True,
+                )
+                summary["notFound"] += 1
+            continue
+        summary["callsNeeded"] += 1
+        if args.dry_run:
+            continue
+        if not api_key or (cap > 0 and int(state.get("calls") or 0) >= cap):
+            summary["stoppedByCap"] = True
+            break
+        _bump_calls(db, state)
+        summary["callsUsed"] += 1
+        try:
+            payload = draft_lesson(
+                api_key=api_key,
+                model=settings.gemini_model,
+                subject_title=topic.get("subject") or "",
+                topic_title=topic.get("title") or "",
+                topic_text=topic.get("text") or "",
+                sources=picked,
+            )
+        except GeminiError as exc:
+            summary["failed"] += 1
+            record_progress(
+                "draft-study-lessons",
+                status="running",
+                progress=f"lesson draft failed for {topic_id}: {str(exc)[:120]}",
+            )
+            if pause > 0:
+                time.sleep(pause)
+            continue
+        insufficient = bool(payload.get("insufficient")) or not str(
+            payload.get("body") or ""
+        ).strip()
+        notes.replace_one(
+            {"_id": note_id},
+            _note_doc(topic, payload, insufficient=insufficient, model=settings.gemini_model),
+            upsert=True,
+        )
+        if insufficient:
+            summary["notFound"] += 1
+        else:
+            summary["drafted"] += 1
+        if pause > 0:
+            time.sleep(pause)
+        if summary["callsUsed"] % 10 == 0:
+            record_progress(
+                "draft-study-lessons",
+                status="running",
+                progress=(
+                    f"{summary['drafted']} drafted, {summary['notFound']} not-found, "
+                    f"{summary['callsUsed']} calls"
+                ),
+            )
+
+    summary["callsToday"] = int((_lesson_state(db)).get("calls") or 0)
+    close_client()
+    record_progress(
+        "draft-study-lessons",
+        status="done",
+        finishedAt=utcnow_iso(),
+        progress=(
+            f"drafted={summary['drafted']} notFound={summary['notFound']} "
+            f"noSource={summary['noSource']} failed={summary['failed']}"
+        ),
+    )
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--subject", action="append", default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--refresh", action="store_true")
+    args = parser.parse_args()
+    print(json.dumps(run(args), indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

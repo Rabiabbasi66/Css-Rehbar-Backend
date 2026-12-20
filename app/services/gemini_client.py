@@ -229,3 +229,90 @@ def tag_questions_batch(
         # treated as "untagged" rather than guessed.
         result[item_id] = topic_id if topic_id in allowed_topics else None
     return result
+
+
+def draft_lesson(
+    *,
+    api_key: str,
+    model: str,
+    subject_title: str,
+    topic_title: str,
+    topic_text: str,
+    sources: list[dict],
+    timeout: int = 120,
+) -> dict:
+    """Draft one study lesson from allowed source excerpts.
+
+    ``sources`` are ``{"id", "title", "publisher", "url", "text"}`` dicts.
+    Returns ``{"title", "body", "keyPoints", "citations"}`` where each
+    citation is ``{"source_id", "title", "url"}``. Raises
+    :class:`GeminiError` on transport/API/parse failures.
+    """
+    if not api_key:
+        raise GeminiError("Gemini API key is not configured.")
+    source_blocks = []
+    for src in sources:
+        source_blocks.append(
+            f'=== SOURCE id="{src["id"]}" — {src.get("title", "")} '
+            f'({src.get("publisher", "")}) {src.get("url", "")} ===\n'
+            f'{(src.get("text") or "")[:6000]}'
+        )
+    prompt = (
+        "Write a short study lesson for a CSS exam candidate.\n"
+        f"Subject: {subject_title}\n"
+        f"Syllabus topic: {topic_title}\n"
+        f"Syllabus text: {(topic_text or '')[:1200]}\n\n"
+        "Allowed sources (use ONLY these; if they do not cover the topic, "
+        "say so in the body and cite nothing):\n"
+        + "\n\n".join(source_blocks)
+        + "\n\nRules:\n"
+        "- Write in your own words; never copy long passages.\n"
+        "- Exact quotes are allowed ONLY for laws/legal text; keep them short.\n"
+        "- Every factual claim must come from the sources above.\n"
+        "- Cite sources inline like [source_id].\n"
+        "- If sources are insufficient, set \"insufficient\": true and "
+        "explain what is missing.\n"
+        'Reply with JSON only: {"title": "...", "body": "...", '
+        '"keyPoints": ["..."], "citations": [{"source_id": "...", '
+        '"title": "...", "url": "..."}], "insufficient": false}'
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+        },
+    }
+    url = ENDPOINT.format(model=model) + "?key=" + urllib.parse.quote(api_key)
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        raise GeminiError(f"Gemini HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise GeminiError(f"Gemini request failed: {type(exc).__name__}") from exc
+    except json.JSONDecodeError as exc:
+        raise GeminiError("Gemini returned invalid JSON envelope.") from exc
+
+    try:
+        text = body["candidates"][0]["content"]["parts"][0]["text"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise GeminiError("Gemini response had no text content.") from exc
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise GeminiError("Gemini reply was not valid JSON.") from exc
+    if not isinstance(parsed, dict):
+        raise GeminiError("Gemini reply was not a JSON object.")
+    return parsed

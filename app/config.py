@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     rate_limit_storage_uri: str = "memory://"
 
     gemini_api_key: SecretStr = SecretStr("")
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_daily_call_cap: int = Field(default=50, ge=0)
     gemini_request_pause_seconds: float = Field(default=4.0, ge=0)
 

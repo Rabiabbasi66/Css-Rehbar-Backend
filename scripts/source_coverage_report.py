@@ -1,11 +1,17 @@
-"""Report syllabus-topic source coverage for the six compulsory subjects.
+"""Honest source-coverage report for the six compulsory subjects.
 
-For each compulsory subject, prints how many syllabus topics have at least
-one usable source excerpt (same ``pick_sources`` logic the lesson drafter
-uses), split into ``production_ok`` and ``personal_only`` scopes.
+Each syllabus topic is classified into a depth level:
 
-``--before-wiki`` excludes ``wiki-*`` library records so the gap-fill
-effect of :mod:`add_wiki_sources` can be compared.
+- ``good``  — 2+ ``production_ok`` sources (official / CC BY / public
+  domain) each with a *relevant* passage (>=2 distinct topic keywords);
+- ``ok``    — 1 such source;
+- ``thin``  — only weak keyword matches (1 keyword) and/or only
+  ``personal_only`` sources (NC/SA licences, Wikipedia/Wikibooks);
+- ``none``  — no usable source matched at all.
+
+``--before-wiki`` excludes ``wiki-*`` library records to show the gap-fill
+effect. ``--list-thin-none`` prints the thin/none topic titles, and
+``--only-personal`` lists topics whose ONLY matches are personal_only.
 
 Run from the project root:
     backend/.venv/Scripts/python.exe backend/scripts/source_coverage_report.py
@@ -28,6 +34,69 @@ from app.config import get_settings  # noqa: E402
 from app.data.subjects import COMPULSORY_SUBJECTS  # noqa: E402
 from app.services.syllabus_topics import SYLLABUS_TOPICS_COLLECTION  # noqa: E402
 from scripts import draft_study_lessons as lessons  # noqa: E402
+from scripts import build_source_library as lib  # noqa: E402
+
+RELEVANT_KW_MIN = 2
+
+
+def _source_texts(sources: list[dict], raw_dir: Path) -> list[tuple[dict, str]]:
+    out = []
+    for src in sources:
+        saved = src.get("savedAs") or ""
+        path = raw_dir / saved if saved else None
+        if path is None or not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if text.strip():
+            out.append((src, text))
+    return out
+
+
+def _match(topic: dict, pairs: list[tuple[dict, str]]) -> dict:
+    """Return per-source match stats for one topic.
+
+    ``{"production_relevant", "production_weak", "personal"}`` counts.
+    """
+    kws = lessons._keywords_for(topic)
+    subject = topic.get("subject") or ""
+    prod_rel = prod_weak = personal = 0
+    for src, text in pairs:
+        if (src.get("subject") or "") != subject:
+            continue
+        excerpt = lessons.source_excerpt(text, kws)
+        if not excerpt:
+            continue
+        low = excerpt.lower()
+        distinct = sum(1 for kw in kws if kw in low)
+        hits = sum(low.count(kw) for kw in kws)
+        if hits == 0:
+            continue
+        scope = src.get("useScope") or "personal_only"
+        if scope == "production_ok":
+            if distinct >= RELEVANT_KW_MIN:
+                prod_rel += 1
+            else:
+                prod_weak += 1
+        else:
+            personal += 1
+    return {
+        "production_relevant": prod_rel,
+        "production_weak": prod_weak,
+        "personal": personal,
+    }
+
+
+def _depth(match: dict) -> str:
+    if match["production_relevant"] >= 2:
+        return "good"
+    if match["production_relevant"] >= 1:
+        return "ok"
+    if match["production_weak"] or match["personal"]:
+        return "thin"
+    return "none"
 
 
 def run(args) -> dict:
@@ -38,6 +107,7 @@ def run(args) -> dict:
     sources = lessons.load_library(app_mode=settings.app_mode)
     if args.before_wiki:
         sources = [s for s in sources if not str(s.get("id") or "").startswith("wiki-")]
+    pairs = _source_texts(sources, lib.RAW_DIR)
 
     titles = [s["title"] for s in COMPULSORY_SUBJECTS]
     topics = list(
@@ -47,57 +117,90 @@ def run(args) -> dict:
     )
 
     rows = []
+    thin_none = []
+    only_personal = []
     for title in titles:
         subject_topics = [t for t in topics if t.get("subject") == title]
-        covered = 0
-        uncovered_ids = []
+        counts = {"good": 0, "ok": 0, "thin": 0, "none": 0}
         for topic in subject_topics:
-            if lessons.pick_sources(topic, sources):
-                covered += 1
-            else:
-                uncovered_ids.append(str(topic.get("_id") or topic.get("id")))
+            match = _match(topic, pairs)
+            depth = _depth(match)
+            counts[depth] += 1
+            topic_id = str(topic.get("_id") or topic.get("id"))
+            if depth in ("thin", "none"):
+                thin_none.append(
+                    {"subject": title, "topicId": topic_id,
+                     "title": topic.get("title") or "", "depth": depth,
+                     "match": match}
+                )
+            if match["personal"] and not match["production_relevant"] and not match["production_weak"]:
+                only_personal.append(
+                    {"subject": title, "topicId": topic_id,
+                     "title": topic.get("title") or ""}
+                )
         total = len(subject_topics)
-        rows.append(
-            {
-                "subject": title,
-                "topics": total,
-                "covered": covered,
-                "pct": round(100.0 * covered / total, 1) if total else 0.0,
-                "uncovered": total - covered,
-            }
-        )
-    total_topics = sum(r["topics"] for r in rows)
-    total_covered = sum(r["covered"] for r in rows)
-    summary = {
+        rows.append({
+            "subject": title,
+            "topics": total,
+            "good": counts["good"],
+            "ok": counts["ok"],
+            "thin": counts["thin"],
+            "none": counts["none"],
+        })
+
+    totals = {k: sum(r[k] for r in rows) for k in ("topics", "good", "ok", "thin", "none")}
+    close_client()
+    return {
         "appMode": settings.app_mode,
         "beforeWiki": bool(args.before_wiki),
         "usableSources": len(sources),
+        "matchedSourceTexts": len(pairs),
         "rows": rows,
-        "totals": {
-            "topics": total_topics,
-            "covered": total_covered,
-            "pct": round(100.0 * total_covered / total_topics, 1) if total_topics else 0.0,
-        },
+        "totals": totals,
+        "thinNone": thin_none,
+        "onlyPersonal": only_personal,
     }
-    close_client()
-    return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--before-wiki", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--list-thin-none", action="store_true")
+    parser.add_argument("--only-personal", action="store_true")
     args = parser.parse_args()
     result = run(args)
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return
-    print(f"APP_MODE={result['appMode']}  beforeWiki={result['beforeWiki']}  usableSources={result['usableSources']}")
-    print(f"{'Subject':38} {'Topics':>6} {'Covered':>7} {'%':>6} {'Gap':>5}")
+    print(
+        f"APP_MODE={result['appMode']}  beforeWiki={result['beforeWiki']}  "
+        f"usableSources={result['usableSources']}  sourceTexts={result['matchedSourceTexts']}"
+    )
+    print(f"{'Subject':38} {'Topics':>6} {'good':>5} {'ok':>4} {'thin':>5} {'none':>5}")
     for r in result["rows"]:
-        print(f"{r['subject']:38} {r['topics']:>6} {r['covered']:>7} {r['pct']:>5.1f}% {r['uncovered']:>5}")
+        print(
+            f"{r['subject']:38} {r['topics']:>6} {r['good']:>5} {r['ok']:>4} "
+            f"{r['thin']:>5} {r['none']:>5}"
+        )
     t = result["totals"]
-    print(f"{'TOTAL':38} {t['topics']:>6} {t['covered']:>7} {t['pct']:>5.1f}% {t['topics'] - t['covered']:>5}")
+    print(
+        f"{'TOTAL':38} {t['topics']:>6} {t['good']:>5} {t['ok']:>4} "
+        f"{t['thin']:>5} {t['none']:>5}"
+    )
+    if args.list_thin_none or args.only_personal:
+        if args.list_thin_none:
+            print("\n--- thin / none topics ---")
+            for item in result["thinNone"]:
+                m = item["match"]
+                print(
+                    f"[{item['depth']:>4}] {item['subject']} :: {item['title']} "
+                    f"(prodRel={m['production_relevant']} prodWeak={m['production_weak']} pers={m['personal']})"
+                )
+        if args.only_personal:
+            print("\n--- topics with ONLY personal_only sources ---")
+            for item in result["onlyPersonal"]:
+                print(f"{item['subject']} :: {item['title']}")
 
 
 if __name__ == "__main__":

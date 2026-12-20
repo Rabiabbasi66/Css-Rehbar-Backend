@@ -389,3 +389,45 @@ def test_purge_personal_sources(tmp_path, monkeypatch):
     monkeypatch.setattr(purge.lib, "LIBRARY_PATH", lib_path)
     found = purge._personal_sources()
     assert [r["id"] for r in found] == ["pers"]
+
+
+# ---------------------------------------------------------------------------
+# honest depth levels (source_coverage_report)
+# ---------------------------------------------------------------------------
+
+
+def test_depth_levels():
+    from scripts import source_coverage_report as cov
+
+    assert cov._depth({"production_relevant": 2, "production_weak": 0, "personal": 0}) == "good"
+    assert cov._depth({"production_relevant": 1, "production_weak": 5, "personal": 3}) == "ok"
+    assert cov._depth({"production_relevant": 0, "production_weak": 1, "personal": 0}) == "thin"
+    assert cov._depth({"production_relevant": 0, "production_weak": 0, "personal": 4}) == "thin"
+    assert cov._depth({"production_relevant": 0, "production_weak": 0, "personal": 0}) == "none"
+
+
+def test_match_respects_subject_and_scope(tmp_path):
+    from scripts import source_coverage_report as cov
+
+    (tmp_path / "prod.txt").write_text(
+        "flood disaster pakistan 2010 indus river basin " * 30, encoding="utf-8"
+    )
+    (tmp_path / "pers.txt").write_text(
+        "flood disaster pakistan 2010 indus river basin " * 30, encoding="utf-8"
+    )
+    (tmp_path / "other.txt").write_text(
+        "completely unrelated chemistry text " * 30, encoding="utf-8"
+    )
+    sources = [
+        {"id": "p1", "subject": "Pakistan Affairs", "savedAs": "prod.txt", "useScope": "production_ok"},
+        {"id": "p2", "subject": "Pakistan Affairs", "savedAs": "pers.txt", "useScope": "personal_only"},
+        {"id": "o1", "subject": "Chemistry", "savedAs": "other.txt", "useScope": "production_ok"},
+    ]
+    pairs = cov._source_texts(sources, tmp_path)
+    topic = {"subject": "Pakistan Affairs", "title": "Floods 2010", "text": "flood 2010 indus"}
+    match = cov._match(topic, pairs)
+    # prod source relevant (>=2 distinct kws), personal counts separately,
+    # other-subject source must be ignored entirely
+    assert match["production_relevant"] == 1
+    assert match["personal"] == 1
+    assert cov._depth(match) == "ok"

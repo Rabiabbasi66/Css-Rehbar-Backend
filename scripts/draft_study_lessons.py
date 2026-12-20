@@ -53,6 +53,8 @@ RAW_DIR = SOURCES_DIR / "raw"
 
 STUDY_NOTES_COLLECTION = "study_notes"
 LESSON_STATE_ID = "ai-lesson-drafting"
+TAG_STATE_ID = "ai-tagging"
+AI_BATCH_SIZE = 20
 
 # Subjects whose content requires a human scholar before student use.
 SCHOLAR_REVIEW_SUBJECTS = frozenset(
@@ -72,7 +74,13 @@ _STOP = frozenset(
 _WORD = re.compile(r"[a-z][a-z0-9]+", re.I)
 
 
-def load_library(path: Path = LIBRARY_PATH) -> list[dict]:
+def load_library(path: Path = LIBRARY_PATH, app_mode: str = "personal") -> list[dict]:
+    """Allowed sources usable in the current APP_MODE.
+
+    ``production_ok`` sources always qualify; ``personal_only`` sources
+    (NC / SA licences, e.g. Wikipedia, most OpenStax books) qualify only
+    while ``APP_MODE=personal``. ``blocked``/missing scopes never qualify.
+    """
     records = []
     if not path.is_file():
         return records
@@ -84,7 +92,10 @@ def load_library(path: Path = LIBRARY_PATH) -> list[dict]:
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if rec.get("decision") == "allowed" and rec.get("fetched"):
+        if rec.get("decision") != "allowed" or not rec.get("fetched"):
+            continue
+        scope = rec.get("useScope") or "personal_only"  # unknown -> conservative
+        if scope == "production_ok" or (scope == "personal_only" and app_mode == "personal"):
             records.append(rec)
     return records
 
@@ -155,6 +166,7 @@ def pick_sources(
             "title": src.get("title") or "",
             "publisher": src.get("publisher") or "",
             "url": src.get("url") or "",
+            "useScope": src.get("useScope") or "production_ok",
             "text": excerpt,
         }
         for _score, src, excerpt in scored[:MAX_SOURCES_PER_TOPIC]
@@ -176,7 +188,43 @@ def _bump_calls(db, doc: dict) -> None:
     db["pipeline_state"].replace_one({"_id": LESSON_STATE_ID}, doc)
 
 
-def _note_doc(topic: dict, payload: dict | None, *, insufficient: bool, model: str) -> dict:
+def _tagging_reserve(db, cap: int) -> int:
+    """API calls today's lesson drafting must leave for question tagging.
+
+    Tagging has priority: we estimate the batches still needed for the AI
+    tagging queue (``ai-pending`` plus retryable ``ai-failed`` docs) and
+    reserve that many calls — capped at what tagging could still use today
+    after its own calls. While the tagging backlog exceeds the daily cap,
+    lesson drafting gets zero calls.
+    """
+    if cap <= 0:
+        return 0
+    tag_doc = db["pipeline_state"].find_one({"_id": TAG_STATE_ID})
+    today = datetime.now(timezone.utc).date().isoformat()
+    tag_calls = int(tag_doc.get("calls") or 0) if tag_doc and tag_doc.get("day") == today else 0
+    try:
+        pending = db["past_questions"].count_documents(
+            {
+                "$or": [
+                    {"tagStatus": "ai-pending"},
+                    {"tagStatus": "ai-failed", "attempts": {"$lt": 3}},
+                ]
+            }
+        )
+    except Exception:
+        pending = 0
+    batches_needed = -(-pending // AI_BATCH_SIZE)  # ceil
+    return min(batches_needed, max(0, cap - tag_calls))
+
+
+def _note_doc(
+    topic: dict,
+    payload: dict | None,
+    *,
+    insufficient: bool,
+    model: str,
+    source_scope: str = "production_ok",
+) -> dict:
     topic_id = topic.get("_id") or topic.get("id")
     now = datetime.now(timezone.utc)
     citations = []
@@ -202,6 +250,7 @@ def _note_doc(topic: dict, payload: dict | None, *, insufficient: bool, model: s
         if str(p).strip()
     ][:8]
     subject = topic.get("subject") or ""
+    is_draft = not insufficient and bool(body)
     return {
         "_id": f"note-{topic_id}",
         "topicId": topic_id,
@@ -211,6 +260,8 @@ def _note_doc(topic: dict, payload: dict | None, *, insufficient: bool, model: s
         "topicTitle": topic.get("title") or "",
         "status": "not_found" if insufficient or not body else "ai_draft",
         "needsScholarReview": subject in SCHOLAR_REVIEW_SUBJECTS,
+        "needsHumanReview": is_draft,
+        "sourceScope": "personal_only" if is_draft and source_scope == "personal_only" else "production_ok",
         "title": str((payload or {}).get("title") or topic.get("title") or "")[:300],
         "body": body[:12000],
         "keyPoints": key_points,
@@ -238,9 +289,10 @@ def run(args) -> dict:
             for d in notes.find({}, {"_id": 1})
         }
 
-    sources = load_library()
+    sources = load_library(app_mode=settings.app_mode)
     state = _lesson_state(db)
     cap = settings.gemini_daily_call_cap
+    reserve = _tagging_reserve(db, cap)
     pause = settings.gemini_request_pause_seconds
     api_key = settings.gemini_api_key.get_secret_value().strip()
 
@@ -252,10 +304,12 @@ def run(args) -> dict:
         "noSource": 0,
         "callsNeeded": 0,
         "callsUsed": 0,
+        "taggingReserve": reserve,
         "drafted": 0,
         "notFound": 0,
         "failed": 0,
         "stoppedByCap": False,
+        "stoppedByTaggingPriority": False,
         "geminiConfigured": bool(api_key),
     }
 
@@ -279,8 +333,14 @@ def run(args) -> dict:
         summary["callsNeeded"] += 1
         if args.dry_run:
             continue
-        if not api_key or (cap > 0 and int(state.get("calls") or 0) >= cap):
+        tag_calls_today = 0
+        tag_doc = db["pipeline_state"].find_one({"_id": TAG_STATE_ID})
+        if tag_doc and tag_doc.get("day") == datetime.now(timezone.utc).date().isoformat():
+            tag_calls_today = int(tag_doc.get("calls") or 0)
+        shared_used = tag_calls_today + int(state.get("calls") or 0)
+        if not api_key or (cap > 0 and shared_used + reserve >= cap):
             summary["stoppedByCap"] = True
+            summary["stoppedByTaggingPriority"] = reserve > 0 and shared_used < cap
             break
         _bump_calls(db, state)
         summary["callsUsed"] += 1
@@ -306,9 +366,17 @@ def run(args) -> dict:
         insufficient = bool(payload.get("insufficient")) or not str(
             payload.get("body") or ""
         ).strip()
+        source_scope = (
+            "personal_only"
+            if any(s.get("useScope") == "personal_only" for s in picked)
+            else "production_ok"
+        )
         notes.replace_one(
             {"_id": note_id},
-            _note_doc(topic, payload, insufficient=insufficient, model=settings.gemini_model),
+            _note_doc(
+                topic, payload, insufficient=insufficient,
+                model=settings.gemini_model, source_scope=source_scope,
+            ),
             upsert=True,
         )
         if insufficient:

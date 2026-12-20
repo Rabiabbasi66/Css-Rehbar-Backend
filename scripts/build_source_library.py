@@ -60,7 +60,100 @@ LIBRARY_PATH = SOURCES_DIR / "library.jsonl"
 USER_AGENT = "CSSRehbarBot/1.0 (+personal study library; contact: local)"
 REQUEST_PAUSE_SECONDS = 4.0
 MAX_TEXT_BYTES = 400_000
+FETCH_MAX_BYTES = 8_000_000  # hard cap on any single download (PDFs included)
 FETCH_TIMEOUT = 30
+
+# Verified per-book licences, checked 2026-12-20 directly on each OpenStax
+# book page's own ``"license"`` metadata (NOT the site-wide footer, which
+# claims NC-SA for all books "except where otherwise noted").
+VERIFIED_LICENCES = {
+    "openstax-biology": {
+        "licence": "CC BY-NC-SA 4.0",
+        "licenceUrl": "https://openstax.org/books/biology-2e",
+        "checked": "2026-12-20",
+        "commercialUse": "no",
+        "shareAlike": "yes",
+    },
+    "openstax-chemistry": {
+        "licence": "CC BY-NC-SA 4.0",
+        "licenceUrl": "https://openstax.org/books/chemistry-2e",
+        "checked": "2026-12-20",
+        "commercialUse": "no",
+        "shareAlike": "yes",
+    },
+    "openstax-physics": {
+        "licence": "CC BY-NC-SA 4.0",
+        "licenceUrl": "https://openstax.org/books/university-physics-volume-1",
+        "checked": "2026-12-20",
+        "commercialUse": "no",
+        "shareAlike": "yes",
+    },
+    "openstax-astronomy": {
+        "licence": "CC BY-NC-SA 4.0",
+        "licenceUrl": "https://openstax.org/books/astronomy-2e",
+        "checked": "2026-12-20",
+        "commercialUse": "no",
+        "shareAlike": "yes",
+    },
+    "openstax-microbiology": {
+        "licence": "CC BY-NC-SA 4.0",
+        "licenceUrl": "https://openstax.org/books/microbiology",
+        "checked": "2026-12-20",
+        "commercialUse": "no",
+        "shareAlike": "yes",
+    },
+    "openstax-psychology": {
+        "licence": "CC BY-NC-SA 4.0",
+        "licenceUrl": "https://openstax.org/books/psychology-2e",
+        "checked": "2026-12-20",
+        "commercialUse": "no",
+        "shareAlike": "yes",
+    },
+    "openstax-macroeconomics": {
+        "licence": "CC BY-NC-SA 4.0",
+        "licenceUrl": "https://openstax.org/books/principles-economics-3e",
+        "checked": "2026-12-20",
+        "commercialUse": "no",
+        "shareAlike": "yes",
+    },
+    # CC BY 4.0 — the book's own metadata says BY, not NC-SA. The page also
+    # mentions NC-SA elsewhere (other books / footer); that must NOT
+    # downgrade this book.
+    "openstax-precalculus": {
+        "licence": "CC BY 4.0",
+        "licenceUrl": "https://openstax.org/books/precalculus",
+        "checked": "2026-12-20",
+        "commercialUse": "yes",
+        "shareAlike": "no",
+    },
+    "openstax-statistics": {
+        "licence": "CC BY 4.0",
+        "licenceUrl": "https://openstax.org/books/introductory-statistics",
+        "checked": "2026-12-20",
+        "commercialUse": "yes",
+        "shareAlike": "no",
+    },
+}
+
+# Maps a canonical licence name to (commercial_use, share_alike).
+_LICENCE_FLAGS = {
+    "CC BY 4.0": ("yes", "no"),
+    "CC BY": ("yes", "no"),
+    "CC BY-SA 4.0": ("yes", "yes"),
+    "CC BY-NC 4.0": ("no", "no"),
+    "CC BY-NC-SA 4.0": ("no", "yes"),
+    "CC BY-ND 4.0": ("yes", "no"),
+    "public domain": ("yes", "no"),
+    "OGL": ("yes", "no"),
+}
+
+_CC_URL_TO_LICENCE = {
+    "by/4.0": "CC BY 4.0",
+    "by-sa/4.0": "CC BY-SA 4.0",
+    "by-nc/4.0": "CC BY-NC 4.0",
+    "by-nc-sa/4.0": "CC BY-NC-SA 4.0",
+    "by-nd/4.0": "CC BY-ND 4.0",
+}
 
 # ---------------------------------------------------------------------------
 # Candidate sources. ``licence_hint`` is what we expect; the fetcher still
@@ -77,6 +170,7 @@ CANDIDATES: list[dict] = [
         "url": "https://na.gov.pk/uploads/documents/67b5658558e94_594.pdf",
         "publisher": "National Assembly of Pakistan",
         "licence_hint": "government publication",
+        "official": True,
         "decision_hint": "allowed",
         "reason_hint": "Official constitution PDF (Ninth Edition, 5 Dec 2024) on na.gov.pk.",
     },
@@ -87,6 +181,7 @@ CANDIDATES: list[dict] = [
         "url": "https://pakistancode.gov.pk/english/UY2FqaJw1-apaUY2Fqa-apaUY2Fvbpw%3D-sg-",
         "publisher": "National Assembly of Pakistan",
         "licence_hint": "government publication",
+        "official": True,
         "decision_hint": "allowed",
         "reason_hint": "Official constitution PDF on na.gov.pk.",
     },
@@ -97,6 +192,7 @@ CANDIDATES: list[dict] = [
         "url": "https://www.fpsc.gov.pk/uploads/syllabus/1767002683737_Syllabus-for-CE-2016-and-onwards.pdf",
         "publisher": "Federal Public Service Commission",
         "licence_hint": "government publication",
+        "official": True,
         "decision_hint": "allowed",
         "reason_hint": "Official syllabus already used for topic extraction.",
     },
@@ -110,7 +206,7 @@ CANDIDATES: list[dict] = [
         "url": "https://openstax.org/books/biology-2e/pages/1-introduction",
         "publisher": "OpenStax / Rice University",
         "licence_hint": "CC BY-NC-SA 4.0",
-        "decision_hint": "restricted",
+        "decision_hint": "allowed",
         "reason_hint": "CC BY-NC-SA — non-commercial + share-alike; restricted.",
     },
     {
@@ -120,7 +216,7 @@ CANDIDATES: list[dict] = [
         "url": "https://openstax.org/books/chemistry-2e/pages/1-introduction",
         "publisher": "OpenStax / Rice University",
         "licence_hint": "CC BY-NC-SA 4.0",
-        "decision_hint": "restricted",
+        "decision_hint": "allowed",
         "reason_hint": "CC BY-NC-SA — non-commercial + share-alike; restricted.",
     },
     {
@@ -130,7 +226,7 @@ CANDIDATES: list[dict] = [
         "url": "https://openstax.org/books/university-physics-volume-1/pages/1-introduction",
         "publisher": "OpenStax / Rice University",
         "licence_hint": "CC BY-NC-SA 4.0",
-        "decision_hint": "restricted",
+        "decision_hint": "allowed",
         "reason_hint": "CC BY-NC-SA — non-commercial + share-alike; restricted.",
     },
     {
@@ -140,7 +236,7 @@ CANDIDATES: list[dict] = [
         "url": "https://openstax.org/books/astronomy-2e/pages/1-introduction",
         "publisher": "OpenStax / Rice University",
         "licence_hint": "CC BY-NC-SA 4.0",
-        "decision_hint": "restricted",
+        "decision_hint": "allowed",
         "reason_hint": "CC BY-NC-SA — non-commercial + share-alike; restricted.",
     },
     # ---- English technique (Precis & Composition / Essay) -----------------
@@ -151,6 +247,7 @@ CANDIDATES: list[dict] = [
         "url": "https://www.plainlanguage.gov/guidelines/",
         "publisher": "U.S. Plain Language Action and Information Network",
         "licence_hint": "US government work (public domain)",
+        "official": True,
         "decision_hint": "allowed",
         "reason_hint": "Public-domain US government guidance on clear writing.",
     },
@@ -172,6 +269,7 @@ CANDIDATES: list[dict] = [
         "url": "https://pid.gov.pk/press-release",
         "publisher": "Press Information Department, Government of Pakistan",
         "licence_hint": "government publication",
+        "official": True,
         "decision_hint": "allowed",
         "reason_hint": "Official government press releases for current affairs.",
     },
@@ -182,6 +280,7 @@ CANDIDATES: list[dict] = [
         "url": "https://www.worldbank.org/en/country/pakistan/overview",
         "publisher": "The World Bank",
         "licence_hint": "CC BY 4.0 (World Bank open data)",
+        "official": True,
         "decision_hint": "allowed",
         "reason_hint": "Official development data and reports.",
     },
@@ -192,6 +291,7 @@ CANDIDATES: list[dict] = [
         "url": "https://pakistan.un.org/en",
         "publisher": "United Nations",
         "licence_hint": "UN terms of use",
+        "official": True,
         "decision_hint": "allowed",
         "reason_hint": "Official UN office page for Pakistan.",
     },
@@ -203,6 +303,7 @@ CANDIDATES: list[dict] = [
         "url": "https://www.fpsc.gov.pk/uploads/syllabus/1767002683737_Syllabus-for-CE-2016-and-onwards.pdf",
         "publisher": "Federal Public Service Commission",
         "licence_hint": "government publication",
+        "official": True,
         "decision_hint": "allowed",
         "reason_hint": "Official syllabus; religious content still needs scholar review.",
     },
@@ -214,7 +315,7 @@ CANDIDATES: list[dict] = [
         "url": "https://openstax.org/books/microbiology/pages/1-introduction",
         "publisher": "OpenStax / Rice University",
         "licence_hint": "CC BY-NC-SA 4.0",
-        "decision_hint": "restricted",
+        "decision_hint": "allowed",
         "reason_hint": "CC BY-NC-SA — non-commercial + share-alike; restricted.",
     },
     {
@@ -224,7 +325,7 @@ CANDIDATES: list[dict] = [
         "url": "https://openstax.org/books/precalculus/pages/1-introduction-to-functions",
         "publisher": "OpenStax / Rice University",
         "licence_hint": "CC BY-NC-SA 4.0",
-        "decision_hint": "restricted",
+        "decision_hint": "allowed",
         "reason_hint": "CC BY-NC-SA — non-commercial + share-alike; restricted.",
     },
     {
@@ -244,7 +345,7 @@ CANDIDATES: list[dict] = [
         "url": "https://openstax.org/books/psychology-2e/pages/1-introduction",
         "publisher": "OpenStax / Rice University",
         "licence_hint": "CC BY-NC-SA 4.0",
-        "decision_hint": "restricted",
+        "decision_hint": "allowed",
         "reason_hint": "CC BY-NC-SA — non-commercial + share-alike; restricted.",
     },
     {
@@ -254,7 +355,7 @@ CANDIDATES: list[dict] = [
         "url": "https://openstax.org/books/principles-economics-3e/pages/1-introduction",
         "publisher": "OpenStax / Rice University",
         "licence_hint": "CC BY-NC-SA 4.0",
-        "decision_hint": "restricted",
+        "decision_hint": "allowed",
         "reason_hint": "CC BY-NC-SA — non-commercial + share-alike; restricted.",
     },
     # ---- Restricted examples (recorded, NOT used for drafts) ---------------
@@ -336,7 +437,7 @@ def _http_get(url: str, timeout: int = FETCH_TIMEOUT) -> tuple[int, bytes, str]:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return (
                 response.status,
-                response.read(MAX_TEXT_BYTES * 2),
+                response.read(FETCH_MAX_BYTES),
                 response.headers.get("Content-Type", ""),
             )
     except Exception as exc:
@@ -368,7 +469,7 @@ def _curl_get(
         data = Path(tmp_path).read_bytes() if Path(tmp_path).exists() else b""
         if status == 0 or proc.returncode != 0 and not data:
             raise original_exc
-        return status, data[: MAX_TEXT_BYTES * 2], content_type
+        return status, data[:FETCH_MAX_BYTES], content_type
     except Exception:
         raise original_exc
     finally:
@@ -402,8 +503,35 @@ _LICENCE_PATTERNS = [
 ]
 
 
+_BOOK_LICENCE_RE = re.compile(r'"license"\s*:\s*\{\s*"url"\s*:\s*"([^"]+)"')
+
+
+def _licence_from_book_json(html: str) -> dict | None:
+    """Per-book licence from the page's own structured ``license`` metadata.
+
+    This is authoritative for the specific book — unlike a site-wide footer
+    that may mention other licences (e.g. "except where otherwise noted").
+    """
+    match = _BOOK_LICENCE_RE.search(html or "")
+    if not match:
+        return None
+    url = match.group(1)
+    for marker, name in _CC_URL_TO_LICENCE.items():
+        if marker in url:
+            commercial, share = _LICENCE_FLAGS[name]
+            return {
+                "licence": name,
+                "licenceUrl": url,
+                "commercialUse": commercial,
+                "shareAlike": share,
+                "licenceSource": "book-json",
+            }
+    return {"licence": url, "licenceUrl": url, "licenceSource": "book-json"}
+
+
 def _sniff_licence(text: str) -> str:
-    """Best-effort licence text found on the fetched page."""
+    """Best-effort licence text found on the fetched page (weak signal —
+    a stray 'NC-SA' mention must not override the book's own licence)."""
     hits = []
     for pattern, label in _LICENCE_PATTERNS:
         match = pattern.search(text or "")
@@ -412,27 +540,87 @@ def _sniff_licence(text: str) -> str:
     return " | ".join(dict.fromkeys(hits)) if hits else "not found"
 
 
+def _sniff_licence_to_flags(found: str) -> tuple[str, str, str] | None:
+    """Map sniffed licence text to (licence, commercialUse, shareAlike).
+
+    Only returns flags when the found text clearly states a CC licence —
+    vague mentions (e.g. a footer listing many licences) stay unknown.
+    """
+    low = (found or "").lower()
+    nc = "noncommercial" in low or "non-commercial" in low or "by-nc" in low or "by nc" in low
+    sa = "sharealike" in low or "share-alike" in low or "by-sa" in low or "by sa" in low
+    nd = "by-nd" in low or "by nd" in low
+    if "by-nc-sa" in low or "nc-sa" in low or "nc sa" in low:
+        return "CC BY-NC-SA 4.0", "no", "yes"
+    if nc and sa:
+        return "CC BY-NC-SA 4.0", "no", "yes"
+    if nc:
+        return "CC BY-NC 4.0", "no", "no"
+    if sa:
+        return "CC BY-SA 4.0", "yes", "yes"
+    if nd:
+        return "CC BY-ND 4.0", "yes", "no"
+    if "cc by" in low or "creative commons attribution" in low:
+        return "CC BY 4.0", "yes", "no"
+    if "public domain" in low:
+        return "public domain", "yes", "no"
+    if "open government licence" in low:
+        return "OGL", "yes", "no"
+    return None
+
+
+def _use_scope(record: dict) -> str:
+    """production_ok | personal_only | blocked.
+
+    Official sources and CC BY / public-domain material may ship in
+    production. NC or SA licences are personal_only (usable for lessons
+    while APP_MODE=personal). Anything skipped/restricted/unknown-licence
+    non-official content is blocked.
+    """
+    decision = record.get("decision")
+    if decision != "allowed":
+        return "blocked"
+    commercial = (record.get("commercialUse") or "").lower()
+    share = (record.get("shareAlike") or "").lower()
+    if commercial == "no" or share == "yes":
+        return "personal_only"
+    licence = (record.get("licence") or record.get("licenceFound") or "").lower()
+    known_free = any(
+        k in licence
+        for k in ("cc by", "public domain", "ogl", "open government", "government publication")
+    )
+    if known_free or record.get("official"):
+        return "production_ok"
+    return "personal_only"
+
+
 def _looks_like_pdf(content_type: str, data: bytes) -> bool:
     return "pdf" in (content_type or "").lower() or data[:5] == b"%PDF-"
+
+
+def _pdf_text(pdf_bytes: bytes) -> str:
+    """Extract text from PDF bytes with pypdf; '' on any failure."""
+    try:
+        import io
+
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        parts = []
+        for page in reader.pages:
+            parts.append(page.extract_text() or "")
+        return "\n".join(parts)
+    except Exception:
+        return ""
 
 
 _RESTRICTIVE_LICENCE = re.compile(r"noncommercial|non-commercial|sharealike|share-alike|by-nc|by-sa|by-nc-sa", re.I)
 
 
-def _apply_licence_decision(record: dict) -> None:
-    """Downgrade to 'restricted' when the page licence is NC/SA — never trust
-    the hint alone."""
-    found = record.get("licenceFound") or ""
-    if record.get("decision") == "allowed" and _RESTRICTIVE_LICENCE.search(found):
-        record["decision"] = "restricted"
-        record["reason"] = (
-            (record.get("reason") or "")
-            + f" Licence on page indicates NC/SA terms ({found[:80]}) — restricted."
-        ).strip()
-
-
 def fetch_source(candidate: dict, pause: float = REQUEST_PAUSE_SECONDS) -> dict:
     """Fetch one candidate and return its library record."""
+    verified = VERIFIED_LICENCES.get(candidate["id"]) or {}
+    hint_flags = _sniff_licence_to_flags(candidate.get("licence_hint") or "")
     record = {
         "id": candidate["id"],
         "subject": candidate.get("subject") or "",
@@ -440,8 +628,16 @@ def fetch_source(candidate: dict, pause: float = REQUEST_PAUSE_SECONDS) -> dict:
         "url": candidate.get("url") or "",
         "accessDate": datetime.now(timezone.utc).date().isoformat(),
         "publisher": candidate.get("publisher") or "",
+        "official": bool(candidate.get("official")),
         "licenceText": candidate.get("licence_hint") or "",
+        "licence": verified.get("licence") or (hint_flags[0] if hint_flags else ""),
+        "licenceUrl": verified.get("licenceUrl") or "",
+        "licenceChecked": verified.get("checked") or "",
         "licenceFound": "",
+        "licenceSource": "verified" if verified else ("hint" if hint_flags else ""),
+        "commercialUse": verified.get("commercialUse") or (hint_flags[1] if hint_flags else "unknown"),
+        "shareAlike": verified.get("shareAlike") or (hint_flags[2] if hint_flags else "unknown"),
+        "useScope": "",
         "decision": candidate.get("decision_hint") or "allowed",
         "reason": candidate.get("reason_hint") or "",
         "fetched": False,
@@ -453,6 +649,7 @@ def fetch_source(candidate: dict, pause: float = REQUEST_PAUSE_SECONDS) -> dict:
     if record["decision"] == "skipped":
         record["fetched"] = False
         record["reason"] = record["reason"] or "Skipped by policy."
+        record["useScope"] = _use_scope(record)
         return record
 
     allowed, robots_note = _robots_allows(record["url"])
@@ -460,6 +657,7 @@ def fetch_source(candidate: dict, pause: float = REQUEST_PAUSE_SECONDS) -> dict:
     if not allowed:
         record["decision"] = "skipped"
         record["reason"] = f"Blocked by robots.txt ({robots_note})."
+        record["useScope"] = _use_scope(record)
         return record
 
     try:
@@ -469,11 +667,13 @@ def fetch_source(candidate: dict, pause: float = REQUEST_PAUSE_SECONDS) -> dict:
         record["decision"] = "not-found" if exc.code == 404 else "skipped"
         record["error"] = f"HTTP {exc.code}"
         record["reason"] = record["reason"] or f"HTTP {exc.code} on fetch."
+        record["useScope"] = _use_scope(record)
         return record
     except Exception as exc:
         record["decision"] = "not-found"
         record["error"] = f"{type(exc).__name__}: {exc}"[:200]
         record["reason"] = record["reason"] or "Fetch failed."
+        record["useScope"] = _use_scope(record)
         return record
     finally:
         time.sleep(pause)
@@ -483,27 +683,49 @@ def fetch_source(candidate: dict, pause: float = REQUEST_PAUSE_SECONDS) -> dict:
     record["fetched"] = True
 
     if _looks_like_pdf(content_type, data):
+        pdf_bytes = data[:FETCH_MAX_BYTES]
         out = RAW_DIR / f"{record['id']}.pdf"
-        out.write_bytes(data[:MAX_TEXT_BYTES * 4])
-        record["savedAs"] = out.name
+        out.write_bytes(pdf_bytes)
+        record["pdfAs"] = out.name
         record["licenceFound"] = "not found (PDF)"
-        _apply_licence_decision(record)
+        # Extract a text layer so lesson drafting can excerpt the PDF.
+        text = _pdf_text(pdf_bytes)
+        if text:
+            (RAW_DIR / f"{record['id']}.txt").write_text(
+                text[:MAX_TEXT_BYTES], encoding="utf-8"
+            )
+            record["savedAs"] = f"{record['id']}.txt"
+        record["useScope"] = _use_scope(record)
         return record
 
-    text = data.decode("utf-8", errors="replace")
+    html = data.decode("utf-8", errors="replace")
     extractor = _TextExtractor()
     try:
-        extractor.feed(text)
+        extractor.feed(html)
         page_text = extractor.text()
     except Exception:
-        page_text = text
+        page_text = html
     page_text = page_text.strip()
-    record["licenceFound"] = _sniff_licence(page_text[:200_000])
+    book_licence = _licence_from_book_json(html)
+    if book_licence and not record["licence"]:
+        record.update(book_licence)
+        record["licenceSource"] = "book-json"
+    elif not record["licence"]:
+        # Fallback: page text only. A stray "NC-SA" mention here does NOT
+        # set commercialUse/shareAlike — those stay "unknown" unless the
+        # book's own metadata confirmed them.
+        record["licenceFound"] = _sniff_licence(page_text[:200_000])
+        sniffed = _sniff_licence_to_flags(record["licenceFound"])
+        if sniffed:
+            record["licence"], record["commercialUse"], record["shareAlike"] = sniffed
+            record["licenceSource"] = "page-text"
+    else:
+        record["licenceFound"] = _sniff_licence(page_text[:200_000])
     (RAW_DIR / f"{record['id']}.txt").write_text(
         page_text[:MAX_TEXT_BYTES], encoding="utf-8"
     )
     record["savedAs"] = f"{record['id']}.txt"
-    _apply_licence_decision(record)
+    record["useScope"] = _use_scope(record)
     return record
 
 

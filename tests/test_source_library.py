@@ -23,24 +23,49 @@ from scripts import draft_study_lessons as lessons  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
-def test_licence_downgrade_nc_sa():
-    rec = {"decision": "allowed", "reason": "ok", "licenceFound": "CC BY-NC-SA 4.0"}
-    lib._apply_licence_decision(rec)
-    assert rec["decision"] == "restricted"
-    assert "restricted" in rec["reason"].lower()
+def test_use_scope_personal_only_for_nc_sa():
+    rec = {
+        "decision": "allowed",
+        "licence": "CC BY-NC-SA 4.0",
+        "commercialUse": "no",
+        "shareAlike": "yes",
+        "official": False,
+    }
+    assert lib._use_scope(rec) == "personal_only"
 
 
-def test_licence_keeps_allowed_for_plain_cc_by():
-    rec = {"decision": "allowed", "reason": "ok", "licenceFound": "CC BY 4.0"}
-    lib._apply_licence_decision(rec)
-    assert rec["decision"] == "allowed"
+def test_use_scope_production_ok_for_cc_by():
+    rec = {
+        "decision": "allowed",
+        "licence": "CC BY 4.0",
+        "commercialUse": "yes",
+        "shareAlike": "no",
+        "official": False,
+    }
+    assert lib._use_scope(rec) == "production_ok"
 
 
-def test_licence_does_not_touch_restricted_or_skipped():
+def test_use_scope_blocked_when_not_allowed():
     for decision in ("restricted", "skipped", "not-found"):
-        rec = {"decision": decision, "licenceFound": "CC BY-NC"}
-        lib._apply_licence_decision(rec)
-        assert rec["decision"] == decision
+        rec = {"decision": decision, "licence": "CC BY-NC", "commercialUse": "no"}
+        assert lib._use_scope(rec) == "blocked"
+
+
+def test_use_scope_official_unknown_licence_is_production_ok():
+    rec = {"decision": "allowed", "official": True, "licence": "", "licenceFound": "not found (PDF)"}
+    assert lib._use_scope(rec) == "production_ok"
+
+
+def test_sniff_flags_nc_sa_not_downgraded_by_stray_by():
+    # A page mentioning both licences must resolve to the stricter one only
+    # when the text actually states it; ambiguous text stays conservative.
+    flags = lib._sniff_licence_to_flags(
+        "Creative Commons Attribution-NonCommercial-ShareAlike 4.0 (CC BY NC-SA)"
+    )
+    assert flags == ("CC BY-NC-SA 4.0", "no", "yes")
+    flags_by = lib._sniff_licence_to_flags("licensed under CC BY 4.0")
+    assert flags_by == ("CC BY 4.0", "yes", "no")
+    assert lib._sniff_licence_to_flags("all rights reserved") is None
 
 
 def test_fetch_source_skipped_never_fetches(monkeypatch):
@@ -90,6 +115,7 @@ def test_fetch_source_allowed_writes_text(monkeypatch, tmp_path):
         pause=0,
     )
     assert record["decision"] == "allowed"
+    assert record["useScope"] == "production_ok"
     assert record["fetched"] is True
     assert record["savedAs"] == "src-1.txt"
     assert (tmp_path / "src-1.txt").is_file()
@@ -110,7 +136,9 @@ def test_fetch_source_nc_page_becomes_restricted(monkeypatch, tmp_path):
         {"id": "src-2", "url": "https://example.com/b", "decision_hint": "allowed"},
         pause=0,
     )
-    assert record["decision"] == "restricted"
+    # NC-SA page text -> still "allowed" but personal_only, never production
+    assert record["decision"] == "allowed"
+    assert record["useScope"] == "personal_only"
 
 
 def test_fetch_source_http_404_not_found(monkeypatch, tmp_path):
@@ -138,15 +166,30 @@ def test_fetch_source_http_404_not_found(monkeypatch, tmp_path):
 
 def test_load_library_only_allowed_and_fetched(tmp_path):
     lines = [
-        {"id": "a", "decision": "allowed", "fetched": True},
-        {"id": "b", "decision": "restricted", "fetched": True},
-        {"id": "c", "decision": "allowed", "fetched": False},
-        {"id": "d", "decision": "skipped", "fetched": False},
+        {"id": "a", "decision": "allowed", "fetched": True, "useScope": "production_ok"},
+        {"id": "b", "decision": "restricted", "fetched": True, "useScope": "blocked"},
+        {"id": "c", "decision": "allowed", "fetched": False, "useScope": "production_ok"},
+        {"id": "d", "decision": "skipped", "fetched": False, "useScope": "blocked"},
     ]
     path = tmp_path / "library.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in lines), encoding="utf-8")
     loaded = lessons.load_library(path)
     assert [r["id"] for r in loaded] == ["a"]
+
+
+def test_load_library_personal_only_needs_personal_mode(tmp_path):
+    lines = [
+        {"id": "prod", "decision": "allowed", "fetched": True, "useScope": "production_ok"},
+        {"id": "pers", "decision": "allowed", "fetched": True, "useScope": "personal_only"},
+        {"id": "unk", "decision": "allowed", "fetched": True},
+    ]
+    path = tmp_path / "library.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in lines), encoding="utf-8")
+    personal = lessons.load_library(path, app_mode="personal")
+    production = lessons.load_library(path, app_mode="production")
+    assert {r["id"] for r in personal} == {"prod", "pers", "unk"}
+    # unknown scope is treated as personal_only -> excluded in production
+    assert {r["id"] for r in production} == {"prod"}
 
 
 def test_keywords_for_topic_filters_stopwords():
@@ -196,14 +239,28 @@ def test_note_doc_draft_status_and_citations():
     assert doc["_id"] == "note-t-1"
     assert doc["status"] == "ai_draft"
     assert doc["needsScholarReview"] is False
+    assert doc["needsHumanReview"] is True
+    assert doc["sourceScope"] == "production_ok"
     assert len(doc["citations"]) == 1
 
 
-def test_note_doc_not_found_and_scholar_review():
+def test_note_doc_personal_only_scope():
+    topic = {"_id": "t-3", "subject": "Pakistan Affairs", "title": "Topic"}
+    payload = {"body": "Body", "citations": []}
+    doc = lessons._note_doc(
+        topic, payload, insufficient=False, model="m", source_scope="personal_only"
+    )
+    assert doc["status"] == "ai_draft"
+    assert doc["sourceScope"] == "personal_only"
+
+
+def test_note_doc_not_found_has_no_human_review():
     topic = {"_id": "t-2", "subject": "Islamic Studies / Ethics", "title": "Topic"}
     doc = lessons._note_doc(topic, None, insufficient=True, model="")
     assert doc["status"] == "not_found"
     assert doc["needsScholarReview"] is True
+    assert doc["needsHumanReview"] is False
+    assert doc["sourceScope"] == "production_ok"
     assert doc["body"] == ""
 
 
@@ -272,3 +329,63 @@ def test_merge_study_notes_no_collection_is_safe(mongo_db):
     subject = _subject_with_topics()
     curriculum_service._merge_study_notes(mongo_db, [subject])
     assert subject["topics"][0]["lessons"] == []
+
+
+# ---------------------------------------------------------------------------
+# tagging-priority reserve + wiki relevance + purge
+# ---------------------------------------------------------------------------
+
+
+def test_tagging_reserve_zero_when_no_pending(mongo_db):
+    assert lessons._tagging_reserve(mongo_db, 50) == 0
+
+
+def test_tagging_reserve_covers_pending_batches(mongo_db):
+    docs = [
+        {"tagStatus": "ai-pending"} for _ in range(45)
+    ]
+    mongo_db["past_questions"].insert_many(docs)
+    # 45 pending -> 3 batches reserved
+    assert lessons._tagging_reserve(mongo_db, 50) == 3
+
+
+def test_tagging_reserve_capped_by_remaining_cap(mongo_db):
+    mongo_db["pipeline_state"].insert_one(
+        {"_id": "ai-tagging", "day": "2000-01-01", "calls": 0}
+    )
+    mongo_db["past_questions"].insert_many(
+        [{"tagStatus": "ai-pending"} for _ in range(2000)]
+    )
+    # 2000 pending -> 100 batches, but cap is 50 -> reserve at most 50
+    assert lessons._tagging_reserve(mongo_db, 50) == 50
+
+
+def test_wiki_relevant_strict_requires_title_match():
+    from scripts import add_wiki_sources as wiki
+
+    topic = {"title": "Essay writing", "text": "", "subject": "English Essay"}
+    article = {"title": "Candidate", "extract": "candidates essays votes"}
+    assert wiki._relevant(topic, article) is True   # loose: kw in extract
+    assert wiki._relevant(topic, article, strict=True) is False  # strict: title only
+    good = {"title": "Essay", "extract": "An essay is..."}
+    assert wiki._relevant(topic, good, strict=True) is True
+
+
+def test_purge_personal_sources(tmp_path, monkeypatch):
+    from scripts import purge_personal_only as purge
+
+    lib_path = tmp_path / "library.jsonl"
+    lib_path.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in [
+                {"id": "prod", "decision": "allowed", "useScope": "production_ok"},
+                {"id": "pers", "decision": "allowed", "useScope": "personal_only"},
+                {"id": "blk", "decision": "skipped", "useScope": "blocked"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(purge.lib, "LIBRARY_PATH", lib_path)
+    found = purge._personal_sources()
+    assert [r["id"] for r in found] == ["pers"]

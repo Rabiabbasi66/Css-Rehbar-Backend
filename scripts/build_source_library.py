@@ -163,6 +163,7 @@ _OPTIONAL_FIELDS = (
     "scheme",
     "year",
     "tier",
+    "pubYear",
 )
 
 # Maps a canonical licence name to (commercial_use, share_alike).
@@ -290,6 +291,7 @@ CANDIDATES: list[dict] = [
         "licence_hint": "public domain",
         "decision_hint": "allowed",
         "reason_hint": "Public-domain text; useful for literature/language study.",
+        "pubYear": 1623,
     },
     # ---- Current Affairs ---------------------------------------------------
     {
@@ -809,6 +811,7 @@ CANDIDATES: list[dict] = [
         "licence_hint": "public domain (Project Gutenberg ebook 35420)",
         "decision_hint": "allowed",
         "reason_hint": "Public-domain logic text; logical/analytical reasoning topic.",
+        "pubYear": 1843,
     },
     # ---- Precis & Composition: public-domain grammar/usage (Gutenberg) ----
     {
@@ -820,6 +823,7 @@ CANDIDATES: list[dict] = [
         "licence_hint": "public domain in the USA (Project Gutenberg ebook 75439)",
         "decision_hint": "allowed",
         "reason_hint": "PD usage guide; confusable words, grammar, sentence correction.",
+        "pubYear": 1924,
     },
     {
         "id": "precis-gutenberg-devlin",
@@ -830,6 +834,7 @@ CANDIDATES: list[dict] = [
         "licence_hint": "public domain (Project Gutenberg ebook 6409)",
         "decision_hint": "allowed",
         "reason_hint": "PD usage manual; grammar, vocabulary, sentence correction.",
+        "pubYear": 1910,
     },
     {
         "id": "precis-gutenberg-wood",
@@ -840,6 +845,7 @@ CANDIDATES: list[dict] = [
         "licence_hint": "public domain (Project Gutenberg ebook 22577)",
         "decision_hint": "allowed",
         "reason_hint": "PD grammar + composition text; precis-style writing topic.",
+        "pubYear": 1914,
     },
 ]
 
@@ -1090,6 +1096,11 @@ def fetch_source(candidate: dict, pause: float = REQUEST_PAUSE_SECONDS) -> dict:
     for key in _OPTIONAL_FIELDS:
         if candidate.get(key):
             record[key] = candidate[key]
+    pub_year = record.get("pubYear")
+    if isinstance(pub_year, int):
+        # "dated" = published more than 80 years ago — lessons built from
+        # such sources carry a "check modern usage" flag.
+        record["dated"] = pub_year < datetime.now(timezone.utc).year - 80
     if record["decision"] == "skipped":
         record["fetched"] = False
         record["reason"] = record["reason"] or "Skipped by policy."

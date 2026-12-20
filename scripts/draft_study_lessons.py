@@ -167,6 +167,7 @@ def pick_sources(
             "publisher": src.get("publisher") or "",
             "url": src.get("url") or "",
             "useScope": src.get("useScope") or "production_ok",
+            "dated": bool(src.get("dated")),
             "text": excerpt,
         }
         for _score, src, excerpt in scored[:MAX_SOURCES_PER_TOPIC]
@@ -224,6 +225,7 @@ def _note_doc(
     insufficient: bool,
     model: str,
     source_scope: str = "production_ok",
+    check_modern_usage: bool = False,
 ) -> dict:
     topic_id = topic.get("_id") or topic.get("id")
     now = datetime.now(timezone.utc)
@@ -262,6 +264,7 @@ def _note_doc(
         "needsScholarReview": subject in SCHOLAR_REVIEW_SUBJECTS,
         "needsHumanReview": is_draft,
         "sourceScope": "personal_only" if is_draft and source_scope == "personal_only" else "production_ok",
+        "checkModernUsage": bool(is_draft and check_modern_usage),
         "title": str((payload or {}).get("title") or topic.get("title") or "")[:300],
         "body": body[:12000],
         "keyPoints": key_points,
@@ -371,11 +374,13 @@ def run(args) -> dict:
             if any(s.get("useScope") == "personal_only" for s in picked)
             else "production_ok"
         )
+        check_modern_usage = any(s.get("dated") for s in picked)
         notes.replace_one(
             {"_id": note_id},
             _note_doc(
                 topic, payload, insufficient=insufficient,
                 model=settings.gemini_model, source_scope=source_scope,
+                check_modern_usage=check_modern_usage,
             ),
             upsert=True,
         )

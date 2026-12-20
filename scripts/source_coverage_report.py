@@ -38,6 +38,43 @@ from scripts import build_source_library as lib  # noqa: E402
 
 RELEVANT_KW_MIN = 2
 
+# Manual audit overrides (see data/sources/reports/depth_audit_*.md,
+# audited 2026-12-20). Topics whose automated "good" rating rested on
+# keyword hits inside navigation/index text — not real passages — were
+# downgraded by hand. Value: (forced_depth, reason).
+DEPTH_OVERRIDES = {
+    # GSA — matched passages were MedlinePlus topic-index link text,
+    # NASA/NIST page chrome or Mill's-Logic TOC, not real coverage.
+    "syl-general-science-ability-general-science-ability-001": (
+        "ok", "Physical Sciences: NASA solar-system page has real on-topic text but other 'relevant' hits are generic keywords"),
+    "syl-general-science-ability-general-science-ability-006": (
+        "thin", "Quantitative Ability: every production hit is a generic keyword ('ability','basic','concepts'); no maths passage"),
+    "syl-general-science-ability-general-science-ability-002": (
+        "thin", "Biological Sciences: matches are index/link text, no cell-biology passage"),
+    "syl-general-science-ability-general-science-ability-003": (
+        "thin", "Quantitative Ability: generic keyword hits ('ability','basic'), no math-skills passage"),
+    "syl-general-science-ability-general-science-ability-004": (
+        "ok", "Food Science: MedlinePlus nutrition index is topically exact but shallow"),
+    "syl-general-science-ability-general-science-ability-005": (
+        "ok", "IT: NIST ITL page is on-topic but is a lab overview, not computer fundamentals"),
+    "syl-general-science-ability-general-science-ability-007": (
+        "ok", "Logical Reasoning: Mill's System of Logic is genuinely relevant; other hits are noise"),
+    "syl-general-science-ability-general-science-ability-008": (
+        "thin", "Mental Abilities: all matches coincidental keywords in nav/TOC text"),
+    # Precis — grammar/usage books matched generic words; no précis or
+    # comprehension or Urdu-translation content exists in the library.
+    "syl-english-precis-composition-english-precis-composition-001": (
+        "ok", "Precis Writing: plainlanguage.gov is the only borderline-relevant source"),
+    "syl-english-precis-composition-english-precis-composition-002": (
+        "thin", "Reading Comprehension: no comprehension passage matched; keyword noise only"),
+    "syl-english-precis-composition-english-precis-composition-005": (
+        "thin", "Grouping of Words: only generic 'list/words' hits, no grouping content"),
+    "syl-english-precis-composition-english-precis-composition-006": (
+        "thin", "Pairs of Words: matches are generic ('different','meanings','shall'), excerpts are unrelated chapters"),
+    "syl-english-precis-composition-english-precis-composition-007": (
+        "thin", "Translation: sources cover English usage, not Urdu-to-English translation"),
+}
+
 
 def _source_texts(sources: list[dict], raw_dir: Path) -> list[tuple[dict, str]]:
     out = []
@@ -125,8 +162,10 @@ def run(args) -> dict:
         for topic in subject_topics:
             match = _match(topic, pairs)
             depth = _depth(match)
-            counts[depth] += 1
             topic_id = str(topic.get("_id") or topic.get("id"))
+            if topic_id in DEPTH_OVERRIDES:
+                depth = DEPTH_OVERRIDES[topic_id][0]
+            counts[depth] += 1
             if depth in ("thin", "none"):
                 thin_none.append(
                     {"subject": title, "topicId": topic_id,

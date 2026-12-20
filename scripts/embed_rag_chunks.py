@@ -209,7 +209,8 @@ def run(args) -> dict:
             break
         texts = [d.get("text") or "" for d in batch]
         vectors = None
-        for attempt in range(3):
+        batch_tokens = sum(max(1, len(t) // 4) for t in texts)
+        for attempt in range(4):
             try:
                 vectors = gemini_client.embed_texts_batch(
                     api_key=api_key,
@@ -221,9 +222,9 @@ def run(args) -> dict:
                 break
             except gemini_client.GeminiError as exc:
                 msg = str(exc)
-                if "429" in msg and attempt < 2:
+                if "429" in msg and attempt < 3:
                     # per-minute quota: wait for the window to reset
-                    time.sleep(65)
+                    time.sleep(70)
                     continue
                 errors.append(msg[:300])
                 break
@@ -261,8 +262,12 @@ def run(args) -> dict:
         calls_today += 1
         embedded_today += len(batch)
         done += len(batch)
-        if pause > 0 and bi + 1 < len(batch_list):
-            time.sleep(pause)
+        # Pace by the ~30k tokens/minute free-tier limit so we stay under
+        # TPM instead of hitting 429 and retrying. batch_tokens is an
+        # estimate (chars/4); keep a safety margin.
+        if bi + 1 < len(batch_list):
+            tpm_wait = batch_tokens / 28000.0 * 60.0
+            time.sleep(max(pause, tpm_wait))
 
     summary.update({
         "embeddedNow": done,

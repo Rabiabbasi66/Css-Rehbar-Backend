@@ -49,7 +49,9 @@ class Settings(BaseSettings):
     gemini_daily_call_cap: int = Field(default=50, ge=0)
     gemini_request_pause_seconds: float = Field(default=4.0, ge=0)
     gemini_embedding_model: str = "gemini-embedding-001"
-    gemini_embedding_daily_cap: int = Field(default=500, ge=0)
+    # Free tier allows ~1,000 embed requests/day and each text in a batch
+    # counts as one request, so the cap counts texts, not HTTP calls.
+    gemini_embedding_daily_cap: int = Field(default=900, ge=0)
     gemini_embedding_batch_size: int = Field(default=50, ge=1, le=100)
     gemini_embedding_pause_seconds: float = Field(default=0.5, ge=0)
     rag_vector_dims: int = Field(default=768, ge=128, le=3072)

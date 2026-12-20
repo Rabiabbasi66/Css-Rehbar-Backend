@@ -7,8 +7,11 @@ stopped and unchanged chunks are never embedded twice.
 
 - Batches of ``GEMINI_EMBEDDING_BATCH_SIZE`` texts per API call.
 - ``GEMINI_EMBEDDING_PAUSE_SECONDS`` pause between calls.
-- Daily request cap from ``GEMINI_EMBEDDING_DAILY_CAP`` (settings),
-  tracked in ``pipeline_state`` under ``rag-embed``.
+- Daily cap from ``GEMINI_EMBEDDING_DAILY_CAP`` (settings) counts
+  **texts**, not HTTP calls — Google's free tier allows ~1,000 embed
+  requests/day and each text in a batch counts as one request. Tracked
+  in ``pipeline_state`` under ``rag-embed``, reset on the Pacific-date
+  boundary to match Google's quota reset.
 - Task type ``RETRIEVAL_DOCUMENT``, dims ``RAG_VECTOR_DIMS`` (768),
   vectors L2-normalised by the client.
 - Chunks with ``use_scope == "personal_only"`` are skipped while
@@ -28,8 +31,9 @@ import argparse
 import json
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = BACKEND_DIR.parent
@@ -46,8 +50,12 @@ BYTES_PER_DIM = 4  # float32
 OVERHEAD_FACTOR = 1.15  # BSON/doc overhead estimate
 
 
+# Google resets the free-tier daily quota at midnight Pacific time.
+_QUOTA_TZ = ZoneInfo("America/Los_Angeles")
+
+
 def _today() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
+    return datetime.now(_QUOTA_TZ).date().isoformat()
 
 
 def _embed_state(db) -> dict:
@@ -204,7 +212,8 @@ def run(args) -> dict:
     errors = []
     batch_list = list(_batches())
     for bi, batch in enumerate(batch_list):
-        if cap > 0 and calls_today >= cap:
+        # The free-tier daily quota counts texts, not HTTP calls.
+        if cap > 0 and embedded_today >= cap:
             stopped_by_cap = True
             break
         texts = [d.get("text") or "" for d in batch]
@@ -230,7 +239,7 @@ def run(args) -> dict:
                 break
         if vectors is None:
             break
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(_QUOTA_TZ).isoformat()
         from pymongo import UpdateOne
         ops = [
             UpdateOne(
@@ -258,7 +267,7 @@ def run(args) -> dict:
                         "embeddedAt": now,
                     }},
                 )
-        _bump(db, state)
+        _bump(db, state, embedded=len(batch))
         calls_today += 1
         embedded_today += len(batch)
         done += len(batch)

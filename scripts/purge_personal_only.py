@@ -14,6 +14,11 @@ What this command touches:
 - ``study_notes`` collection — notes with ``sourceScope ==
   "personal_only"`` are listed and, with ``--apply``, deleted. Notes are
   AI drafts and can be regenerated after production-safe sources exist.
+- ``rag_chunks`` collection — chunks built from ``personal_only``
+  sources (``use_scope == "personal_only"``) and lesson chunks whose
+  ``sourceScope`` is ``personal_only`` are listed and deleted with
+  ``--apply``. Chunks are rebuilt by ``build_rag_chunks.py``; their
+  embeddings live on the same document and are removed with it.
 - embedding collections — any collection whose name contains ``embed``
   is scanned for docs flagged ``personalOnly``/``sourceScope ==
   "personal_only"`` or referencing a removed note id, and those docs are
@@ -97,6 +102,19 @@ def run(args) -> dict:
     note_ids |= {f"note-{n.get('topicId')}" for n in personal_notes if n.get("topicId")}
     embed_docs = _embedding_docs(db, note_ids)
 
+    # rag_chunks: personal_only source chunks + personal_only lesson chunks
+    rag_query = {
+        "$or": [
+            {"use_scope": "personal_only"},
+            {"kind": "lesson", "sourceScope": "personal_only"},
+        ]
+    }
+    rag_docs = []
+    try:
+        rag_docs = list(db["rag_chunks"].find(rag_query, {"_id": 1, "kind": 1, "sourceId": 1}))
+    except Exception:
+        pass
+
     summary = {
         "apply": bool(args.apply),
         "personalSources": [
@@ -112,7 +130,12 @@ def run(args) -> dict:
         "embeddingDocs": {
             coll: len(docs) for coll, docs in embed_docs.items()
         },
-        "removed": {"sources": 0, "notes": 0, "embeddings": 0},
+        "ragChunks": [
+            {"id": str(d.get("_id")), "kind": d.get("kind"), "sourceId": d.get("sourceId")}
+            for d in rag_docs[:50]
+        ],
+        "ragChunkCount": len(rag_docs),
+        "removed": {"sources": 0, "notes": 0, "embeddings": 0, "ragChunks": 0},
     }
 
     if args.apply:
@@ -129,6 +152,9 @@ def run(args) -> dict:
             ids = [d["_id"] for d in docs]
             result = db[coll].delete_many({"_id": {"$in": ids}})
             summary["removed"]["embeddings"] += result.deleted_count
+        if rag_docs:
+            result = db["rag_chunks"].delete_many(rag_query)
+            summary["removed"]["ragChunks"] = result.deleted_count
 
     close_client()
     return summary

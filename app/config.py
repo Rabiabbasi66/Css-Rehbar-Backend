@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_daily_call_cap: int = Field(default=50, ge=0)
     gemini_request_pause_seconds: float = Field(default=4.0, ge=0)
+    gemini_embedding_model: str = "gemini-embedding-001"
+    gemini_embedding_daily_cap: int = Field(default=500, ge=0)
+    gemini_embedding_batch_size: int = Field(default=50, ge=1, le=100)
+    gemini_embedding_pause_seconds: float = Field(default=0.5, ge=0)
+    rag_vector_dims: int = Field(default=768, ge=128, le=3072)
 
     mpt_pass_mark: int = Field(default=66, ge=0, le=200)
     mpt_duration_minutes: int = Field(default=200, ge=1, le=600)

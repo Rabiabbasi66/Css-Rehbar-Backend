@@ -1,0 +1,256 @@
+"""Embed ``rag_chunks`` documents with Gemini ``gemini-embedding-001``.
+
+Resumable queue: only chunks whose ``embedHash`` differs from
+``chunkHash`` (or that have no ``embedding`` yet) are sent. Results are
+written back onto the same document, so re-running continues where it
+stopped and unchanged chunks are never embedded twice.
+
+- Batches of ``GEMINI_EMBEDDING_BATCH_SIZE`` texts per API call.
+- ``GEMINI_EMBEDDING_PAUSE_SECONDS`` pause between calls.
+- Daily request cap from ``GEMINI_EMBEDDING_DAILY_CAP`` (settings),
+  tracked in ``pipeline_state`` under ``rag-embed``.
+- Task type ``RETRIEVAL_DOCUMENT``, dims ``RAG_VECTOR_DIMS`` (768),
+  vectors L2-normalised by the client.
+- Chunks with ``use_scope == "personal_only"`` are skipped while
+  ``APP_MODE=production``.
+- Safety stop: if the estimated database size would pass 250 MB the job
+  warns and exits before calling the API.
+
+Dry-run by default — ``--apply`` performs the real embedding job:
+
+    backend/.venv/Scripts/python.exe backend/scripts/embed_rag_chunks.py
+    backend/.venv/Scripts/python.exe backend/scripts/embed_rag_chunks.py --apply
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = BACKEND_DIR.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.config import get_settings  # noqa: E402
+from app.services import gemini_client  # noqa: E402
+from scripts.build_rag_chunks import RAG_CHUNKS_COLLECTION  # noqa: E402
+
+STATE_ID = "rag-embed"
+MAX_DB_MB = 250
+BYTES_PER_DIM = 4  # float32
+OVERHEAD_FACTOR = 1.15  # BSON/doc overhead estimate
+
+
+def _today() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _embed_state(db) -> dict:
+    today = _today()
+    doc = db["pipeline_state"].find_one({"_id": STATE_ID})
+    if not doc or doc.get("day") != today:
+        doc = {"_id": STATE_ID, "day": today, "calls": 0, "embedded": 0}
+        db["pipeline_state"].replace_one({"_id": STATE_ID}, doc, upsert=True)
+    return doc
+
+
+def _bump(db, doc: dict, embedded: int = 0) -> None:
+    doc["calls"] = int(doc.get("calls") or 0) + 1
+    doc["embedded"] = int(doc.get("embedded") or 0) + embedded
+    db["pipeline_state"].replace_one({"_id": STATE_ID}, doc)
+
+
+def _pending_query(app_mode: str) -> dict:
+    """Chunks needing (re-)embedding."""
+    query: dict = {
+        "$or": [
+            {"embedding": {"$exists": False}},
+            {"embedHash": {"$exists": False}},
+        ]
+    }
+    # embedHash mismatch is checked in Python (cannot compare fields cheaply)
+    if app_mode == "production":
+        query["use_scope"] = {"$ne": "personal_only"}
+    return query
+
+
+def _db_size_mb(db) -> float:
+    try:
+        stats = db.command("dbStats")
+        return (stats.get("dataSize", 0) + stats.get("storageSize", 0)) / 1e6
+    except Exception:
+        return -1.0
+
+
+def collect_pending(db, app_mode: str) -> tuple[list[dict], dict]:
+    """Return (pending chunks needing embedding, stats)."""
+    col = db[RAG_CHUNKS_COLLECTION]
+    total = col.count_documents({})
+    embedded = col.count_documents({"embedding": {"$exists": True}})
+    pending = []
+    skipped_scope = 0
+    hash_mismatch = 0
+    for doc in col.find(_pending_query(app_mode), {"embedding": 0}):
+        if doc.get("embedHash") and doc.get("embedHash") != doc.get("chunkHash"):
+            hash_mismatch += 1
+        if app_mode == "production" and doc.get("use_scope") == "personal_only":
+            skipped_scope += 1
+            continue
+        pending.append(doc)
+    # docs WITH embedding but stale embedHash also need re-embedding
+    for doc in col.find(
+        {"embedding": {"$exists": True}, "embedHash": {"$exists": True}},
+        {"embedding": 0},
+    ):
+        if doc.get("embedHash") != doc.get("chunkHash"):
+            if app_mode == "production" and doc.get("use_scope") == "personal_only":
+                continue
+            hash_mismatch += 1
+            pending.append(doc)
+    by_kind: dict[str, int] = {}
+    for d in pending:
+        by_kind[d.get("kind") or "?"] = by_kind.get(d.get("kind") or "?", 0) + 1
+    return pending, {
+        "total": total,
+        "embedded": embedded,
+        "pending": len(pending),
+        "pendingByKind": by_kind,
+        "skippedPersonalOnly": skipped_scope,
+        "staleHash": hash_mismatch,
+    }
+
+
+def run(args) -> dict:
+    from app.db import close_client, get_database
+
+    settings = get_settings()
+    db = get_database()
+    col = db[RAG_CHUNKS_COLLECTION]
+    app_mode = settings.app_mode
+    dims = settings.rag_vector_dims
+    batch_size = settings.gemini_embedding_batch_size
+    cap = settings.gemini_embedding_daily_cap
+    pause = settings.gemini_embedding_pause_seconds
+
+    pending, stats = collect_pending(db, app_mode)
+    calls_needed = -(-len(pending) // batch_size) if pending else 0
+    est_vector_mb = len(pending) * dims * BYTES_PER_DIM * OVERHEAD_FACTOR / 1e6
+    current_mb = _db_size_mb(db)
+
+    summary = {
+        "dryRun": not args.apply,
+        "appMode": app_mode,
+        "model": settings.gemini_embedding_model,
+        "dims": dims,
+        "taskType": "RETRIEVAL_DOCUMENT",
+        **stats,
+        "batchSize": batch_size,
+        "callsNeeded": calls_needed,
+        "dailyCap": cap,
+        "estNewVectorMB": round(est_vector_mb, 1),
+        "currentDbMB": round(current_mb, 1) if current_mb >= 0 else "unknown",
+        "projectedDbMB": (
+            round(current_mb + est_vector_mb, 1) if current_mb >= 0 else "unknown"
+        ),
+    }
+
+    # 250 MB guard
+    if current_mb >= 0 and current_mb + est_vector_mb > MAX_DB_MB:
+        summary["stoppedBySizeGuard"] = True
+        summary["warning"] = (
+            f"Estimated database size {current_mb + est_vector_mb:.0f} MB would "
+            f"pass the {MAX_DB_MB} MB limit — job stopped before any API call."
+        )
+        close_client()
+        return summary
+
+    if not args.apply:
+        close_client()
+        return summary
+
+    api_key = settings.gemini_api_key.get_secret_value()
+    state = _embed_state(db)
+    calls_today = int(state.get("calls") or 0)
+    embedded_today = int(state.get("embedded") or 0)
+
+    done = 0
+    stopped_by_cap = False
+    errors = []
+    for i in range(0, len(pending), batch_size):
+        if cap > 0 and calls_today >= cap:
+            stopped_by_cap = True
+            break
+        batch = pending[i:i + batch_size]
+        texts = [d.get("text") or "" for d in batch]
+        try:
+            vectors = gemini_client.embed_texts_batch(
+                api_key=api_key,
+                model=settings.gemini_embedding_model,
+                texts=texts,
+                task_type="RETRIEVAL_DOCUMENT",
+                output_dimensionality=dims,
+            )
+        except gemini_client.GeminiError as exc:
+            errors.append(str(exc)[:300])
+            break
+        now = datetime.now(timezone.utc).isoformat()
+        from pymongo import UpdateOne
+        ops = [
+            UpdateOne(
+                {"_id": d["_id"]},
+                {"$set": {
+                    "embedding": vec,
+                    "embedHash": d.get("chunkHash"),
+                    "embedModel": settings.gemini_embedding_model,
+                    "embeddedAt": now,
+                }},
+            )
+            for d, vec in zip(batch, vectors)
+        ]
+        try:
+            col.bulk_write(ops, ordered=False)
+        except TypeError:
+            # mongomock (tests) lacks bulk_write sort support
+            for d, vec in zip(batch, vectors):
+                col.update_one(
+                    {"_id": d["_id"]},
+                    {"$set": {
+                        "embedding": vec,
+                        "embedHash": d.get("chunkHash"),
+                        "embedModel": settings.gemini_embedding_model,
+                        "embeddedAt": now,
+                    }},
+                )
+        _bump(db, state)
+        calls_today += 1
+        embedded_today += len(batch)
+        done += len(batch)
+        if pause > 0 and i + batch_size < len(pending):
+            time.sleep(pause)
+
+    summary.update({
+        "embeddedNow": done,
+        "callsUsedToday": calls_today,
+        "embeddedTotalToday": embedded_today,
+        "stoppedByCap": stopped_by_cap,
+        "errors": errors,
+    })
+    close_client()
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true",
+                        help="Run the real embedding job (default: dry-run).")
+    args = parser.parse_args()
+    print(json.dumps(run(args), indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

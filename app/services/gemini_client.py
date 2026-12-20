@@ -316,3 +316,82 @@ def draft_lesson(
     if not isinstance(parsed, dict):
         raise GeminiError("Gemini reply was not a JSON object.")
     return parsed
+
+
+EMBED_ENDPOINT = (
+    "https://generativelanguage.googleapis.com/v1beta/models/{model}:batchEmbedContents"
+)
+
+
+def l2_normalize(vector: list[float]) -> list[float]:
+    """L2-normalise an embedding vector (required for truncated
+    Matryoshka dimensions so cosine similarity stays correct)."""
+    norm = sum(float(v) * float(v) for v in vector) ** 0.5
+    if norm <= 0:
+        return vector
+    return [float(v) / norm for v in vector]
+
+
+def embed_texts_batch(
+    *,
+    api_key: str,
+    model: str,
+    texts: list[str],
+    task_type: str = "RETRIEVAL_DOCUMENT",
+    output_dimensionality: int = 768,
+    timeout: int = 120,
+) -> list[list[float]]:
+    """Embed a batch of texts via ``batchEmbedContents``.
+
+    ``task_type`` is ``RETRIEVAL_DOCUMENT`` for chunks being indexed and
+    ``RETRIEVAL_QUERY`` for search queries, per the Gemini embedding
+    docs. Returned vectors are L2-normalised. Raises
+    :class:`GeminiError` on transport/API failures.
+    """
+    if not api_key:
+        raise GeminiError("Gemini API key is not configured.")
+    if not texts:
+        return []
+    payload = {
+        "requests": [
+            {
+                "model": f"models/{model}",
+                "content": {"parts": [{"text": t[:8000]}]},
+                "taskType": task_type,
+                "outputDimensionality": output_dimensionality,
+            }
+            for t in texts
+        ]
+    }
+    url = EMBED_ENDPOINT.format(model=model) + "?key=" + urllib.parse.quote(api_key)
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        raise GeminiError(f"Gemini embed HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise GeminiError(f"Gemini embed request failed: {type(exc).__name__}") from exc
+    except json.JSONDecodeError as exc:
+        raise GeminiError("Gemini embed returned invalid JSON envelope.") from exc
+
+    try:
+        embeddings = body["embeddings"]
+        vectors = [list(e["values"]) for e in embeddings]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise GeminiError("Gemini embed response had no embedding values.") from exc
+    if len(vectors) != len(texts):
+        raise GeminiError(
+            f"Gemini embed returned {len(vectors)} vectors for {len(texts)} texts."
+        )
+    return [l2_normalize(v) for v in vectors]

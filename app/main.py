@@ -12,6 +12,7 @@ from app.api.health import router as health_router
 from app.api.me import router as me_router
 from app.api.notebook import router as notebook_router
 from app.api.past_papers import router as past_papers_router
+from app.api.rag import router as rag_router
 from app.api.study_plan import router as study_plan_router
 from app.api.tests import router as tests_router
 from app.config import Settings, get_settings
@@ -159,6 +160,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(notebook_router, prefix="/api")
     app.include_router(past_papers_router, prefix="/api")
     app.include_router(tests_router, prefix="/api")
+    app.include_router(rag_router, prefix="/api")
     return app
 
 

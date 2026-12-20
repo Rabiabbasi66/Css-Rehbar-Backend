@@ -138,7 +138,11 @@ def run(args) -> dict:
     pause = settings.gemini_embedding_pause_seconds
 
     pending, stats = collect_pending(db, app_mode)
-    calls_needed = -(-len(pending) // batch_size) if pending else 0
+    est_tokens = sum(max(1, len(d.get("text") or "") // 4) for d in pending)
+    calls_needed = max(
+        -(-len(pending) // batch_size) if pending else 0,
+        -(-est_tokens // 20000) if pending else 0,
+    )
     est_vector_mb = len(pending) * dims * BYTES_PER_DIM * OVERHEAD_FACTOR / 1e6
     current_mb = _db_size_mb(db)
 
@@ -178,25 +182,52 @@ def run(args) -> dict:
     calls_today = int(state.get("calls") or 0)
     embedded_today = int(state.get("embedded") or 0)
 
+    # Token-aware batching: the free tier allows ~30k tokens/minute, so a
+    # batch must stay well under that. ~4 chars/token estimate.
+    max_batch_tokens = 20000
+
+    def _batches():
+        buf, buf_tokens = [], 0
+        for d in pending:
+            est = max(1, len(d.get("text") or "") // 4)
+            if buf and (buf_tokens + est > max_batch_tokens
+                        or len(buf) >= batch_size):
+                yield buf
+                buf, buf_tokens = [], 0
+            buf.append(d)
+            buf_tokens += est
+        if buf:
+            yield buf
+
     done = 0
     stopped_by_cap = False
     errors = []
-    for i in range(0, len(pending), batch_size):
+    batch_list = list(_batches())
+    for bi, batch in enumerate(batch_list):
         if cap > 0 and calls_today >= cap:
             stopped_by_cap = True
             break
-        batch = pending[i:i + batch_size]
         texts = [d.get("text") or "" for d in batch]
-        try:
-            vectors = gemini_client.embed_texts_batch(
-                api_key=api_key,
-                model=settings.gemini_embedding_model,
-                texts=texts,
-                task_type="RETRIEVAL_DOCUMENT",
-                output_dimensionality=dims,
-            )
-        except gemini_client.GeminiError as exc:
-            errors.append(str(exc)[:300])
+        vectors = None
+        for attempt in range(3):
+            try:
+                vectors = gemini_client.embed_texts_batch(
+                    api_key=api_key,
+                    model=settings.gemini_embedding_model,
+                    texts=texts,
+                    task_type="RETRIEVAL_DOCUMENT",
+                    output_dimensionality=dims,
+                )
+                break
+            except gemini_client.GeminiError as exc:
+                msg = str(exc)
+                if "429" in msg and attempt < 2:
+                    # per-minute quota: wait for the window to reset
+                    time.sleep(65)
+                    continue
+                errors.append(msg[:300])
+                break
+        if vectors is None:
             break
         now = datetime.now(timezone.utc).isoformat()
         from pymongo import UpdateOne
@@ -230,7 +261,7 @@ def run(args) -> dict:
         calls_today += 1
         embedded_today += len(batch)
         done += len(batch)
-        if pause > 0 and i + batch_size < len(pending):
+        if pause > 0 and bi + 1 < len(batch_list):
             time.sleep(pause)
 
     summary.update({

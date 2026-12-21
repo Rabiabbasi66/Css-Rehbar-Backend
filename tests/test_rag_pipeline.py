@@ -399,3 +399,33 @@ def test_purge_dry_run_keeps_chunks(monkeypatch) -> None:
     assert result["ragChunkCount"] == 1
     assert result["removed"]["ragChunks"] == 0
     assert db["rag_chunks"].count_documents({}) == 1
+
+
+def test_source_docs_skip_incomplete_text(tmp_path, monkeypatch):
+    """Landing-page stub sources must not produce RAG chunks."""
+    import scripts.build_rag_chunks as brc
+    import scripts.draft_study_lessons as lessons
+    import scripts.build_source_library as lib
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "full.txt").write_text(
+        "Real source content about flood management in Pakistan. " * 30,
+        encoding="utf-8")
+    (raw / "stub.txt").write_text(
+        "Skip navigation menu home about contact links " * 30,
+        encoding="utf-8")
+    recs = [
+        {"id": "full-src", "subject": "Pakistan Affairs",
+         "savedAs": "full.txt", "title": "Full", "url": "u",
+         "useScope": "production_ok"},
+        {"id": "stub-src", "subject": "Pakistan Affairs",
+         "savedAs": "stub.txt", "title": "Stub", "url": "u",
+         "useScope": "production_ok", "incompleteText": True},
+    ]
+    monkeypatch.setattr(lib, "RAW_DIR", raw)
+    monkeypatch.setattr(lessons, "load_library", lambda app_mode="personal": recs)
+    docs, _stats = brc._source_docs("personal")
+    source_ids = {d.get("sourceId") for d in docs}
+    assert "full-src" in source_ids
+    assert "stub-src" not in source_ids

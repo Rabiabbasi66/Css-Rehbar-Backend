@@ -190,6 +190,10 @@ def _source_docs(app_mode: str) -> tuple[list[dict], dict]:
     for rec in lessons.load_library(app_mode="personal"):
         # personal_only sources are chunked too — retrieval and the
         # embedding job filter them by APP_MODE / purge handles removal.
+        # incompleteText records are landing-page stubs; skip them until
+        # a full-text fetch replaces savedAs.
+        if rec.get("incompleteText"):
+            continue
         saved = rec.get("savedAs") or ""
         path = lib.RAW_DIR / saved if saved else None
         if not path or not path.is_file():

@@ -223,6 +223,22 @@ def test_pick_sources_matches_subject_and_limits(tmp_path):
     assert picked[0]["text"]
 
 
+def test_pick_sources_skips_incomplete_text(tmp_path):
+    """Landing-page stubs must never feed lesson excerpts."""
+    raw = tmp_path
+    (raw / "stub.txt").write_text("skip navigation menu links " * 50, encoding="utf-8")
+    (raw / "full.txt").write_text("flood 2010 pakistan disaster " * 50, encoding="utf-8")
+    sources = [
+        {"id": "stub", "subject": "Pakistan Affairs", "savedAs": "stub.txt",
+         "title": "Stub", "url": "u", "incompleteText": True},
+        {"id": "full", "subject": "Pakistan Affairs", "savedAs": "full.txt",
+         "title": "Full", "url": "u"},
+    ]
+    topic = {"subject": "Pakistan Affairs", "title": "Floods 2010", "text": "flood"}
+    picked = lessons.pick_sources(topic, sources, raw_dir=raw)
+    assert [p["id"] for p in picked] == ["full"]
+
+
 def test_note_doc_draft_status_and_citations():
     topic = {"_id": "t-1", "subject": "Pakistan Affairs", "title": "Topic", "paper": "PA", "topicNumber": "1"}
     payload = {
@@ -472,3 +488,50 @@ def test_pipeline_tables_syllabus_rows_filters(tmp_path, monkeypatch):
     rows = pt._syllabus_rows(recs)
     assert len(rows) == 2
     assert {r["tier"] for r in rows} == {"syllabus", "rules"}
+
+
+# ---------------------------------------------------------------------------
+# fetch_openstax_full
+# ---------------------------------------------------------------------------
+
+
+def test_openstax_parse_toc_slugs():
+    from scripts import fetch_openstax_full as fos
+
+    tree = {
+        "title": "Book", "slug": "book",
+        "contents": [
+            {"title": "Preface", "slug": "preface", "contents": []},
+            {"title": "<span>1</span> Unit", "slug": "1-unit", "contents": [
+                {"title": "<span>1</span> Chapter", "slug": "1-chapter",
+                 "contents": [
+                     {"title": "Introduction", "slug": "1-introduction",
+                      "contents": []},
+                     {"title": "<span>1.1</span> Section", "slug": "1-1-section",
+                      "contents": []},
+                 ]},
+            ]},
+        ],
+    }
+    html = "<html><script>window.__PRELOADED_STATE__ = " + json.dumps(
+        {"content": {"book": {"tree": tree}}}) + ";</script></html>"
+    slugs = fos.parse_toc_slugs(html)
+    assert [s["slug"] for s in slugs] == ["preface", "1-introduction", "1-1-section"]
+    assert slugs[1]["title"] == "Introduction"
+    assert "1.1" in slugs[2]["title"]
+
+
+def test_openstax_parse_toc_slugs_no_state():
+    from scripts import fetch_openstax_full as fos
+
+    assert fos.parse_toc_slugs("<html>no state</html>") == []
+    assert fos.parse_toc_slugs(
+        "window.__PRELOADED_STATE__ = {bad json" ) == []
+
+
+def test_openstax_book_slug():
+    from scripts import fetch_openstax_full as fos
+
+    rec = {"url": "https://openstax.org/books/biology-2e/pages/1-introduction"}
+    assert fos.book_slug(rec) == "biology-2e"
+    assert fos.book_slug({"url": "https://example.com/x"}) == ""

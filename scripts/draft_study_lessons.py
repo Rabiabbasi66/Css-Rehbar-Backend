@@ -143,7 +143,13 @@ def pick_sources(
     """Return up to MAX_SOURCES_PER_TOPIC source dicts with excerpts."""
     subject = topic.get("subject") or ""
     keywords = _keywords_for(topic)
-    candidates = [s for s in sources if s.get("subject") == subject]
+    # ``incompleteText`` marks sources whose saved text is only a landing
+    # page, navigation stub or first chapter — excerpting them produces
+    # junk windows, so they never feed lesson drafts.
+    candidates = [
+        s for s in sources
+        if s.get("subject") == subject and not s.get("incompleteText")
+    ]
     scored = []
     for src in candidates:
         saved = src.get("savedAs") or ""

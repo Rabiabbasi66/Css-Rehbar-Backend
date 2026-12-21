@@ -429,3 +429,70 @@ def test_source_docs_skip_incomplete_text(tmp_path, monkeypatch):
     source_ids = {d.get("sourceId") for d in docs}
     assert "full-src" in source_ids
     assert "stub-src" not in source_ids
+
+
+# ---------------- embed priority / blocked / filters ----------------
+
+def test_collect_pending_skips_blocked_scope_and_sources() -> None:
+    db = mongomock.MongoClient().db
+    col = db[build_rag_chunks.RAG_CHUNKS_COLLECTION]
+    col.insert_many([
+        {"_id": "ok", "kind": "source", "text": "x" * 300,
+         "chunkHash": "h1", "use_scope": "production_ok"},
+        {"_id": "blocked-scope", "kind": "source", "text": "x" * 300,
+         "chunkHash": "h2", "use_scope": "blocked"},
+        {"_id": "blocked-src", "kind": "source", "text": "x" * 300,
+         "chunkHash": "h3", "use_scope": "production_ok",
+         "sourceId": "is-bible-kjv"},
+    ])
+    pending, stats = embed_rag_chunks.collect_pending(db, "personal")
+    ids = {d["_id"] for d in pending}
+    assert ids == {"ok"}
+    assert stats["skippedBlocked"] == 2
+
+
+def test_embed_priority_order_and_filters(monkeypatch) -> None:
+    db = mongomock.MongoClient().db
+    col = db[build_rag_chunks.RAG_CHUNKS_COLLECTION]
+    col.insert_many([
+        {"_id": "pq", "kind": "past_question", "text": "x" * 300,
+         "chunkHash": "h1", "use_scope": "production_ok",
+         "subject": "Pakistan Affairs"},
+        {"_id": "prio-src", "kind": "source", "text": "x" * 300,
+         "chunkHash": "h2", "use_scope": "production_ok",
+         "subject": "Pakistan Affairs"},
+        {"_id": "other-src", "kind": "source", "text": "x" * 300,
+         "chunkHash": "h3", "use_scope": "production_ok",
+         "subject": "Sociology"},
+        {"_id": "syl", "kind": "syllabus", "text": "x" * 300,
+         "chunkHash": "h4", "use_scope": "production_ok",
+         "subject": "Pakistan Affairs"},
+    ])
+    monkeypatch.setattr("app.db.get_database", lambda: db)
+    monkeypatch.setattr("app.db.close_client", lambda: None)
+
+    class Args:
+        apply = False
+        kind = None
+        subject = None
+    result = embed_rag_chunks.run(Args())
+    # dry-run does not expose order; test _priority directly instead
+    docs = list(col.find({}, {"embedding": 0}))
+    docs.sort(key=embed_rag_chunks._priority)
+    assert [d["_id"] for d in docs] == ["pq", "prio-src", "other-src", "syl"]
+    assert result["priorityTiers"] == {"0": 1, "1": 1, "2": 1, "3": 1}
+
+    class ArgsK:
+        apply = False
+        kind = ["past_question"]
+        subject = None
+    result_k = embed_rag_chunks.run(ArgsK())
+    assert result_k["filteredPending"] == 1
+    assert result_k["pendingByKind"] == {"past_question": 1, "source": 2, "syllabus": 1}
+
+    class ArgsS:
+        apply = False
+        kind = None
+        subject = ["Sociology"]
+    result_s = embed_rag_chunks.run(ArgsS())
+    assert result_s["filteredPending"] == 1

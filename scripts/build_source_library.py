@@ -155,6 +155,16 @@ VERIFIED_LICENCES = {
     },
 }
 
+# Sources that must NEVER feed lessons, MCQ evidence or embeddings —
+# religious content is scholar-verified only (owner decision 2026-12-21).
+BLOCKED_SOURCE_IDS = frozenset({
+    "is-koran-sale",
+    "is-sbe-sacred-books",
+    "is-buddhism-rhys-davids",
+    "is-annals-early-caliphate",
+    "is-bible-kjv",
+})
+
 # Records may feed additional subjects via ``extraSubjects`` (declared,
 # verified coverage only). Applied on top of any candidate field so it
 # survives ``--refresh`` rebuilds.
@@ -1356,8 +1366,11 @@ def _use_scope(record: dict) -> str:
     Official sources and CC BY / public-domain material may ship in
     production. NC or SA licences are personal_only (usable for lessons
     while APP_MODE=personal). Anything skipped/restricted/unknown-licence
-    non-official content is blocked.
+    non-official content is blocked. BLOCKED_SOURCE_IDS (religious
+    texts pending scholar review) are always blocked.
     """
+    if record.get("id") in BLOCKED_SOURCE_IDS:
+        return "blocked"
     decision = record.get("decision")
     if decision != "allowed":
         return "blocked"
@@ -1436,6 +1449,12 @@ def fetch_source(candidate: dict, pause: float = REQUEST_PAUSE_SECONDS) -> dict:
             extra.append(subj)
     if extra:
         record["extraSubjects"] = extra
+    if record["id"] in BLOCKED_SOURCE_IDS:
+        record["useScope"] = "blocked"
+        record["reason"] = (
+            (record.get("reason") or "")
+            + " BLOCKED: religious content requires scholar-verified sources only."
+        ).strip()
     pub_year = record.get("pubYear")
     if isinstance(pub_year, int):
         # "dated" = published more than 80 years ago — lessons built from

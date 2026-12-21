@@ -15,7 +15,14 @@ stopped and unchanged chunks are never embedded twice.
 - Task type ``RETRIEVAL_DOCUMENT``, dims ``RAG_VECTOR_DIMS`` (768),
   vectors L2-normalised by the client.
 - Chunks with ``use_scope == "personal_only"`` are skipped while
-  ``APP_MODE=production``.
+  ``APP_MODE=production``; ``use_scope == "blocked"`` and chunks whose
+  ``sourceId`` is in ``BLOCKED_SOURCE_IDS`` (religious texts awaiting
+  scholar review) are never embedded in any mode.
+- Embedding order is priority-based (stable within each tier):
+  (a) ``past_question`` chunks, (b) ``source`` chunks for the compulsory
+  subjects and MPT papers, (c) ``source`` chunks for other subjects,
+  (d) everything else (syllabus/mpt/lesson kinds). ``--kind`` and
+  ``--subject`` narrow the queue.
 - Safety stop: if the estimated database size would pass 250 MB the job
   warns and exits before calling the API.
 
@@ -43,11 +50,41 @@ if str(BACKEND_DIR) not in sys.path:
 from app.config import get_settings  # noqa: E402
 from app.services import gemini_client  # noqa: E402
 from scripts.build_rag_chunks import RAG_CHUNKS_COLLECTION  # noqa: E402
+from scripts.build_source_library import BLOCKED_SOURCE_IDS  # noqa: E402
 
 STATE_ID = "rag-embed"
 MAX_DB_MB = 250
 BYTES_PER_DIM = 4  # float32
 OVERHEAD_FACTOR = 1.15  # BSON/doc overhead estimate
+
+# Compulsory CSS subjects + the five MPT papers — their sources embed
+# before optional-subject sources (owner priority order).
+PRIORITY_SUBJECTS = frozenset({
+    "Pakistan Affairs",
+    "Islamic Studies / Ethics",
+    "General Science & Ability",
+    "English Essay",
+    "English Literature",
+    "English Precis & Composition",
+    "Current Affairs",
+    "MPT English",
+    "MPT General Abilities",
+    "MPT General Knowledge",
+    "MPT Islamic Studies",
+    "MPT Urdu",
+})
+
+
+def _priority(doc: dict) -> int:
+    """Embedding priority tier — lower embeds first."""
+    kind = doc.get("kind") or ""
+    if kind == "past_question":
+        return 0
+    if kind == "source" and (doc.get("subject") or "") in PRIORITY_SUBJECTS:
+        return 1
+    if kind == "source":
+        return 2
+    return 3
 
 
 # Google resets the free-tier daily quota at midnight Pacific time.
@@ -102,12 +139,18 @@ def collect_pending(db, app_mode: str) -> tuple[list[dict], dict]:
     embedded = col.count_documents({"embedding": {"$exists": True}})
     pending = []
     skipped_scope = 0
+    skipped_blocked = 0
     hash_mismatch = 0
     for doc in col.find(_pending_query(app_mode), {"embedding": 0}):
         if doc.get("embedHash") and doc.get("embedHash") != doc.get("chunkHash"):
             hash_mismatch += 1
         if app_mode == "production" and doc.get("use_scope") == "personal_only":
             skipped_scope += 1
+            continue
+        if doc.get("use_scope") == "blocked" or (
+            doc.get("sourceId") in BLOCKED_SOURCE_IDS
+        ):
+            skipped_blocked += 1
             continue
         pending.append(doc)
     # docs WITH embedding but stale embedHash also need re-embedding
@@ -117,6 +160,10 @@ def collect_pending(db, app_mode: str) -> tuple[list[dict], dict]:
     ):
         if doc.get("embedHash") != doc.get("chunkHash"):
             if app_mode == "production" and doc.get("use_scope") == "personal_only":
+                continue
+            if doc.get("use_scope") == "blocked" or (
+                doc.get("sourceId") in BLOCKED_SOURCE_IDS
+            ):
                 continue
             hash_mismatch += 1
             pending.append(doc)
@@ -129,6 +176,7 @@ def collect_pending(db, app_mode: str) -> tuple[list[dict], dict]:
         "pending": len(pending),
         "pendingByKind": by_kind,
         "skippedPersonalOnly": skipped_scope,
+        "skippedBlocked": skipped_blocked,
         "staleHash": hash_mismatch,
     }
 
@@ -146,6 +194,22 @@ def run(args) -> dict:
     pause = settings.gemini_embedding_pause_seconds
 
     pending, stats = collect_pending(db, app_mode)
+    kind_filter = getattr(args, "kind", None) or []
+    subject_filter = getattr(args, "subject", None) or []
+    if kind_filter:
+        wanted = set(kind_filter)
+        pending = [d for d in pending if (d.get("kind") or "") in wanted]
+    if subject_filter:
+        wanted_subj = set(subject_filter)
+        pending = [
+            d for d in pending if (d.get("subject") or "") in wanted_subj
+        ]
+    # Priority order (stable): past_question > priority-subject sources >
+    # other sources > everything else.
+    pending.sort(key=_priority)
+    tiers: dict[int, int] = {}
+    for d in pending:
+        tiers[_priority(d)] = tiers.get(_priority(d), 0) + 1
     est_tokens = sum(max(1, len(d.get("text") or "") // 4) for d in pending)
     calls_needed = max(
         -(-len(pending) // batch_size) if pending else 0,
@@ -161,6 +225,10 @@ def run(args) -> dict:
         "dims": dims,
         "taskType": "RETRIEVAL_DOCUMENT",
         **stats,
+        "filteredPending": len(pending),
+        "kindFilter": kind_filter or None,
+        "subjectFilter": subject_filter or None,
+        "priorityTiers": {str(k): tiers[k] for k in sorted(tiers)},
         "batchSize": batch_size,
         "callsNeeded": calls_needed,
         "dailyCap": cap,
@@ -293,6 +361,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true",
                         help="Run the real embedding job (default: dry-run).")
+    parser.add_argument("--kind", action="append", default=None,
+                        help="Only embed chunks of this kind "
+                             "(past_question|source|syllabus|mpt|lesson); repeatable.")
+    parser.add_argument("--subject", action="append", default=None,
+                        help="Only embed chunks of this subject; repeatable.")
     args = parser.parse_args()
     print(json.dumps(run(args), indent=2, ensure_ascii=False))
 

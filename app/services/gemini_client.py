@@ -269,11 +269,22 @@ def draft_lesson(
         "- Write in your own words; never copy long passages.\n"
         "- Exact quotes are allowed ONLY for laws/legal text; keep them short.\n"
         "- Every factual claim must come from the sources above.\n"
+        "- NEVER use material from another subject or paper, even if it "
+        "appears inside a source document (e.g. a syllabus that lists "
+        "many subjects).\n"
         "- Cite sources inline like [source_id].\n"
         "- If sources are insufficient, set \"insufficient\": true and "
         "explain what is missing.\n"
+        "- Structure the lesson as JSON \"sections\" with EXACTLY these "
+        "keys: introduction, background, keyPoints, causesOrDevelopments, "
+        "impact, examAngle. Any section the sources do not support must "
+        "be the exact text \"not covered in our sources\" — never fill "
+        "it from your own knowledge.\n"
         'Reply with JSON only: {"title": "...", "body": "...", '
-        '"keyPoints": ["..."], "citations": [{"source_id": "...", '
+        '"keyPoints": ["..."], "sections": {"introduction": "...", '
+        '"background": "...", "keyPoints": "...", '
+        '"causesOrDevelopments": "...", "impact": "...", '
+        '"examAngle": "..."}, "citations": [{"source_id": "...", '
         '"title": "...", "url": "..."}], "insufficient": false}'
     )
     payload = {

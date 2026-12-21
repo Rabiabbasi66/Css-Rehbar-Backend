@@ -535,3 +535,136 @@ def test_openstax_book_slug():
     rec = {"url": "https://openstax.org/books/biology-2e/pages/1-introduction"}
     assert fos.book_slug(rec) == "biology-2e"
     assert fos.book_slug({"url": "https://example.com/x"}) == ""
+
+
+# ---------------------------------------------------------------------------
+# paper-section scoping (cross-subject leak fix)
+# ---------------------------------------------------------------------------
+
+
+def test_paper_sections_splits_on_markers():
+    text = (
+        "PAPER:       SOCIOLOGY                 (100 MARKS)\n"
+        "I. General Sociology\npoverty education health\n"
+        "PAPER:               PAKISTAN AFFAIRS              (100 MARKS)\n"
+        "I. Ideology of Pakistan\n"
+    )
+    sections = lessons.paper_sections(text)
+    assert [n for n, _ in sections] == ["sociology", "pakistan affairs"]
+    pa = lessons.scope_text_to_paper(text, "PAKISTAN AFFAIRS")
+    assert "Ideology of Pakistan" in pa
+    assert "poverty education health" not in pa
+
+
+def test_scope_text_to_paper_no_markers_returns_full():
+    text = "plain single-subject document text"
+    assert lessons.scope_text_to_paper(text, "PAKISTAN AFFAIRS") == text
+
+
+def test_scope_text_to_paper_unknown_paper_returns_empty():
+    text = (
+        "PAPER: SOCIOLOGY (100 MARKS)\nsociology text\n"
+        "PAPER: PAKISTAN AFFAIRS (100 MARKS)\npa text\n"
+    )
+    assert lessons.scope_text_to_paper(text, "CHEMISTRY") == ""
+    # No paper hint on a sectioned doc -> empty, never cross-subject.
+    assert lessons.scope_text_to_paper(text, "") == ""
+
+
+def test_pick_sources_never_leaks_other_subject_section(tmp_path):
+    """A PA lesson must not receive Sociology text from a shared PDF."""
+    raw = tmp_path
+    syllabus = (
+        "PAPER:       SOCIOLOGY                 (100 MARKS)\n"
+        "I. General Sociology\n"
+        "social problems poverty education health deviance crime " * 30 +
+        "\nPAPER:               PAKISTAN AFFAIRS              (100 MARKS)\n"
+        "I. Ideology of Pakistan\n"
+        "ideology pakistan muslim renaissance movements reforms " * 30
+    )
+    (raw / "syllabus.txt").write_text(syllabus, encoding="utf-8")
+    sources = [
+        {"id": "pk-fpsc-syllabus", "subject": "Pakistan Affairs",
+         "savedAs": "syllabus.txt", "title": "Syllabus", "url": "u"},
+    ]
+    topic = {
+        "subject": "Pakistan Affairs",
+        "paper": "PAKISTAN AFFAIRS",
+        "title": "Prevailing Social Problems of Pakistan",
+        "text": "social problems poverty education",
+    }
+    picked = lessons.pick_sources(topic, sources, raw_dir=raw)
+    assert len(picked) == 1
+    excerpt = picked[0]["text"].lower()
+    assert "sociology" not in excerpt
+    assert "ideology" in excerpt or "pakistan affairs" in excerpt
+
+
+# ---------------------------------------------------------------------------
+# citation years + outdated label + sections
+# ---------------------------------------------------------------------------
+
+
+def test_source_year_prefers_pub_year():
+    assert lessons._source_year({"pubYear": 1924}) == 1924
+    assert lessons._source_year({"year": "2016"}) == 2016
+    assert lessons._source_year({"archiveTimestamp": "20141023012309"}) == 2014
+    assert lessons._source_year({"accessDate": "2026-12-20"}) == 2026
+    assert lessons._source_year({}) is None
+
+
+def test_note_doc_citation_year_and_outdated_label():
+    topic = {
+        "_id": "t-old", "subject": "Pakistan Affairs",
+        "title": "The Recent Constitutional Amendments",
+        "text": "constitutional amendments latest",
+    }
+    payload = {
+        "title": "L", "body": "Body",
+        "keyPoints": [],
+        "citations": [{"source_id": "old-src", "title": "S", "url": "u"}],
+        "sections": {"introduction": "Intro text",
+                     "background": "not covered in our sources"},
+    }
+    doc = lessons._note_doc(
+        topic, payload, insufficient=False, model="m",
+        source_years={"old-src": 2010},
+    )
+    assert doc["status"] == "ai_draft"
+    assert doc["citations"][0]["year"] == 2010
+    assert doc["mayBeOutdated"] is True
+    assert doc["freshnessNote"] == lessons.FRESHNESS_LABEL
+    # sections are stored; missing ones become the honest marker
+    assert doc["sections"]["introduction"] == "Intro text"
+    assert doc["sections"]["impact"] == "not covered in our sources"
+    assert "## Introduction" in doc["body"]
+
+
+def test_note_doc_recent_source_no_outdated_label():
+    topic = {
+        "_id": "t-new", "subject": "Pakistan Affairs",
+        "title": "Latest Constitutional Amendments",
+        "text": "amendments",
+    }
+    payload = {
+        "title": "L", "body": "Body", "keyPoints": [],
+        "citations": [{"source_id": "new-src", "title": "S", "url": "u"}],
+    }
+    doc = lessons._note_doc(
+        topic, payload, insufficient=False, model="m",
+        source_years={"new-src": 2025},
+    )
+    assert doc["mayBeOutdated"] is False
+    assert doc["freshnessNote"] == ""
+
+
+def test_note_doc_non_sensitive_topic_never_outdated():
+    topic = {"_id": "t-x", "subject": "Pakistan Affairs",
+             "title": "Ideology of Pakistan", "text": "ideology"}
+    payload = {"title": "L", "body": "Body", "keyPoints": [],
+               "citations": []}
+    doc = lessons._note_doc(
+        topic, payload, insufficient=False, model="m",
+        source_years={},
+    )
+    assert doc["mayBeOutdated"] is False

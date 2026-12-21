@@ -72,6 +72,67 @@ _STOP = frozenset(
     "the and for with from that this its are was were has have had not but all any can will would should into over under between through about against during each other such than then them they there these those what when where which while who whom why how also been being does did done only very just more most some same both few own off out per via etc or of in on at to by as is it be an a no so".split()
 )
 _WORD = re.compile(r"[a-z][a-z0-9]+", re.I)
+_PAPER_MARKER = re.compile(
+    r"(?im)^\s*PAPER:\s*(?P<name>.+?)\s*\(\s*\d+\s*MARKS?\s*\)"
+)
+
+# Time-sensitive topics (constitution, amendments, current affairs,
+# budgets, elections...) need a freshness check: if every cited source is
+# older than this many years the lesson gets an "outdated" label.
+TIME_SENSITIVE_RE = re.compile(
+    r"constitution|amendment|current affairs|recent|latest|budget|"
+    r"economic survey|census|election|visit|talks|agreement|accord|"
+    r"summit|crisis|deadlock|impeach|martial|takeover|coup",
+    re.I,
+)
+OUTDATED_YEARS = 2
+FRESHNESS_LABEL = "may be outdated - verify with a recent source"
+LESSON_SECTIONS = (
+    "introduction",
+    "background",
+    "keyPoints",
+    "causesOrDevelopments",
+    "impact",
+    "examAngle",
+)
+
+
+def _norm_name(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
+
+
+def paper_sections(text: str) -> list[tuple[str, str]]:
+    """Split a multi-paper document (the FPSC syllabus PDF) into
+    ``(paper_name, block_text)`` pairs on ``PAPER: <name> (N MARKS)``
+    markers. Returns ``[]`` when the document has no such markers."""
+    matches = list(_PAPER_MARKER.finditer(text or ""))
+    if not matches:
+        return []
+    out = []
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        out.append((_norm_name(m.group("name")), text[m.start():end]))
+    return out
+
+
+def scope_text_to_paper(text: str, paper: str) -> str:
+    """Return only the blocks of ``text`` belonging to ``paper``.
+
+    Multi-subject documents (the FPSC syllabus lists every CSS paper)
+    must never feed a lesson excerpts from another subject's section —
+    that is how Sociology text reached a Pakistan Affairs lesson.
+    Documents without PAPER markers are returned unchanged.
+    """
+    sections = paper_sections(text)
+    if not sections:
+        return text
+    wanted = _norm_name(paper)
+    if not wanted:
+        # A sectioned document with no paper hint cannot be scoped —
+        # return nothing rather than risk another subject's text.
+        return ""
+    blocks = [block for name, block in sections if name == wanted]
+    return "\n".join(blocks) if blocks else ""
 
 
 def load_library(path: Path = LIBRARY_PATH, app_mode: str = "personal") -> list[dict]:
@@ -160,6 +221,9 @@ def pick_sources(
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        # Multi-paper documents (FPSC syllabus) are scoped to the
+        # topic's own paper so no other subject's section can leak in.
+        text = scope_text_to_paper(text, topic.get("paper") or "")
         excerpt = source_excerpt(text, keywords)
         if not excerpt:
             continue
@@ -224,6 +288,54 @@ def _tagging_reserve(db, cap: int) -> int:
     return min(batches_needed, max(0, cap - tag_calls))
 
 
+def _source_year(rec: dict) -> int | None:
+    """Best available publication/access year for a library record."""
+    for key in ("pubYear", "year"):
+        val = rec.get(key)
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str) and val[:4].isdigit():
+            return int(val[:4])
+    ts = str(rec.get("archiveTimestamp") or "")
+    if ts[:4].isdigit():
+        return int(ts[:4])
+    access = str(rec.get("accessDate") or "")
+    if access[:4].isdigit():
+        return int(access[:4])
+    return None
+
+
+def _is_time_sensitive(topic: dict) -> bool:
+    haystack = f"{topic.get('title') or ''} {topic.get('text') or ''}"
+    return bool(TIME_SENSITIVE_RE.search(haystack))
+
+
+def _clean_sections(payload: dict | None) -> dict:
+    """Keep only the fixed lesson sections; missing ones get the honest
+    'not covered' marker instead of model-memory filler."""
+    raw = (payload or {}).get("sections")
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for key in LESSON_SECTIONS:
+        value = str(raw.get(key) or "").strip()[:6000]
+        out[key] = value if value else "not covered in our sources"
+    return out
+
+
+def _sections_to_body(sections: dict) -> str:
+    labels = {
+        "introduction": "Introduction",
+        "background": "Background",
+        "keyPoints": "Key points",
+        "causesOrDevelopments": "Causes or developments",
+        "impact": "Impact",
+        "examAngle": "Exam angle",
+    }
+    return "\n\n".join(
+        f"## {labels[key]}\n{sections[key]}" for key in LESSON_SECTIONS
+    )
+
+
 def _note_doc(
     topic: dict,
     payload: dict | None,
@@ -232,9 +344,11 @@ def _note_doc(
     model: str,
     source_scope: str = "production_ok",
     check_modern_usage: bool = False,
+    source_years: dict | None = None,
 ) -> dict:
     topic_id = topic.get("_id") or topic.get("id")
     now = datetime.now(timezone.utc)
+    source_years = source_years or {}
     citations = []
     seen = set()
     for cite in (payload or {}).get("citations") or []:
@@ -244,14 +358,19 @@ def _note_doc(
         if not sid or sid in seen:
             continue
         seen.add(sid)
-        citations.append(
-            {
-                "sourceId": sid,
-                "title": str(cite.get("title") or "")[:300],
-                "url": str(cite.get("url") or "")[:1000],
-            }
-        )
-    body = str((payload or {}).get("body") or "").strip()
+        entry = {
+            "sourceId": sid,
+            "title": str(cite.get("title") or "")[:300],
+            "url": str(cite.get("url") or "")[:1000],
+        }
+        year = source_years.get(sid)
+        if year:
+            entry["year"] = year
+        citations.append(entry)
+    sections = _clean_sections(payload)
+    body = _sections_to_body(sections) if any(
+        v != "not covered in our sources" for v in sections.values()
+    ) else str((payload or {}).get("body") or "").strip()
     key_points = [
         str(p).strip()[:400]
         for p in ((payload or {}).get("keyPoints") or [])
@@ -259,6 +378,15 @@ def _note_doc(
     ][:8]
     subject = topic.get("subject") or ""
     is_draft = not insufficient and bool(body)
+    cited_years = [c["year"] for c in citations if c.get("year")]
+    may_be_outdated = bool(
+        is_draft
+        and _is_time_sensitive(topic)
+        and (
+            not cited_years
+            or max(cited_years) < now.year - OUTDATED_YEARS
+        )
+    )
     return {
         "_id": f"note-{topic_id}",
         "topicId": topic_id,
@@ -271,6 +399,9 @@ def _note_doc(
         "needsHumanReview": is_draft,
         "sourceScope": "personal_only" if is_draft and source_scope == "personal_only" else "production_ok",
         "checkModernUsage": bool(is_draft and check_modern_usage),
+        "mayBeOutdated": may_be_outdated,
+        "freshnessNote": FRESHNESS_LABEL if may_be_outdated else "",
+        "sections": sections if is_draft else {},
         "title": str((payload or {}).get("title") or topic.get("title") or "")[:300],
         "body": body[:12000],
         "keyPoints": key_points,
@@ -289,6 +420,8 @@ def run(args) -> dict:
     query: dict = {"kind": "topic"}
     if args.subject:
         query["subject"] = {"$in": args.subject}
+    if getattr(args, "topic_id", None):
+        query["_id"] = {"$in": args.topic_id}
     topics = list(db[SYLLABUS_TOPICS_COLLECTION].find(query).sort("_id", 1))
     notes = db[STUDY_NOTES_COLLECTION]
     existing_ids = set()
@@ -299,6 +432,9 @@ def run(args) -> dict:
         }
 
     sources = load_library(app_mode=settings.app_mode)
+    source_years = {
+        (s.get("id") or ""): _source_year(s) for s in sources
+    }
     state = _lesson_state(db)
     cap = settings.gemini_daily_call_cap
     reserve = _tagging_reserve(db, cap)
@@ -325,7 +461,8 @@ def run(args) -> dict:
     for topic in topics:
         topic_id = topic.get("_id") or topic.get("id")
         note_id = f"note-{topic_id}"
-        if note_id in existing_ids:
+        # --topic-id is an explicit redraft request: never skip those.
+        if note_id in existing_ids and not (args.refresh or args.topic_id):
             summary["alreadyDrafted"] += 1
             continue
         picked = pick_sources(topic, sources)
@@ -334,7 +471,10 @@ def run(args) -> dict:
             if not args.dry_run:
                 notes.replace_one(
                     {"_id": note_id},
-                    _note_doc(topic, None, insufficient=True, model=""),
+                    _note_doc(
+                topic, None, insufficient=True, model="",
+                source_years=source_years,
+            ),
                     upsert=True,
                 )
                 summary["notFound"] += 1
@@ -387,6 +527,7 @@ def run(args) -> dict:
                 topic, payload, insufficient=insufficient,
                 model=settings.gemini_model, source_scope=source_scope,
                 check_modern_usage=check_modern_usage,
+                source_years=source_years,
             ),
             upsert=True,
         )
@@ -423,6 +564,9 @@ def run(args) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--subject", action="append", default=None)
+    parser.add_argument("--topic-id", action="append", default=None,
+                        help="draft only these syllabus_topics _id values "
+                             "(repeatable); existing notes are replaced")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()

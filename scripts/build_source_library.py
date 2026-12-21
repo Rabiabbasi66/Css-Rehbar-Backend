@@ -155,6 +155,21 @@ VERIFIED_LICENCES = {
     },
 }
 
+# Records may feed additional subjects via ``extraSubjects`` (declared,
+# verified coverage only). Applied on top of any candidate field so it
+# survives ``--refresh`` rebuilds.
+EXTRA_SUBJECT_OVERRIDES = {
+    # Dated official documents also usable for Current Affairs papers.
+    "pa-pes-overview": ["Current Affairs"],
+    "pa-pes-fiscal": ["Current Affairs"],
+    "pa-pes-trade": ["Current Affairs"],
+    "pa-pes-energy": ["Current Affairs"],
+    "pa-pes-population": ["Current Affairs"],
+    "pa-pes-education": ["Current Affairs"],
+    "pa-imf-2024": ["Current Affairs"],
+    "pa-un-unga-afghanistan": ["Current Affairs"],
+}
+
 # Optional candidate keys copied verbatim into the library record (used for
 # archive.org captures: the snapshot timestamp is part of the citation).
 _OPTIONAL_FIELDS = (
@@ -435,6 +450,109 @@ CANDIDATES: list[dict] = [
         "decision_hint": "allowed",
         "reason_hint": "Official treaty text; SCO membership/cooperation.",
         "pubYear": 2002,
+    },
+    # ---- Islamic Studies: public-domain primary texts & histories --------
+    # Scholar-review note: these are historical/primary texts, not fatwas.
+    # Topics on contemporary rulings still need the scholar brief.
+    {
+        "id": "is-koran-sale",
+        "subject": "Islamic Studies / Ethics",
+        "title": "The Koran (Al-Qur'an) — George Sale translation",
+        "url": "https://www.gutenberg.org/cache/epub/7440/pg7440.txt",
+        "publisher": "Project Gutenberg (trans. George Sale, 1734)",
+        "licence_hint": "public domain",
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain Quran translation with preliminary discourse on Islam and Mohammed.",
+        "pubYear": 1734,
+    },
+    {
+        "id": "is-sbe-sacred-books",
+        "subject": "Islamic Studies / Ethics",
+        "title": "Sacred Books of the East (Max Müller ed.) — Vedic, Zend, Dhammapada, Upanishads, Koran selections",
+        "url": "https://www.gutenberg.org/files/12894/12894-0.txt",
+        "publisher": "Project Gutenberg / Oxford University Press",
+        "licence_hint": "public domain",
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain sacred texts of Hinduism, Buddhism, Zoroastrianism and Islam selections.",
+        "pubYear": 1900,
+    },
+    {
+        "id": "is-buddhism-rhys-davids",
+        "subject": "Islamic Studies / Ethics",
+        "title": "Buddhism: Its History and Literature — T. W. Rhys Davids",
+        "url": "https://archive.org/download/in.ernet.dli.2015.279742/2015.279742.Buddhism-Its_djvu.txt",
+        "publisher": "T. W. Rhys Davids (Internet Archive / DLI scan)",
+        "licence_hint": "public domain (author d. 1922; Library of Congress PD)",
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain scholarly history of Buddhism.",
+        "pubYear": 1896,
+    },
+    {
+        "id": "is-annals-early-caliphate",
+        "subject": "Islamic Studies / Ethics",
+        "title": "Annals of the Early Caliphate — Sir William Muir",
+        "url": "https://www.gutenberg.org/files/72386/72386-0.txt",
+        "publisher": "Project Gutenberg (orig. Oriental Press, 1883)",
+        "licence_hint": "public domain",
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain history of early Islamic civilisation and caliphates.",
+        "pubYear": 1883,
+    },
+    {
+        "id": "is-bible-kjv",
+        "subject": "Islamic Studies / Ethics",
+        "title": "The Bible, King James Version",
+        "url": "https://www.gutenberg.org/files/10/10-0.txt",
+        "publisher": "Project Gutenberg",
+        "licence_hint": "public domain",
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain Bible; Jewish and Christian historical background.",
+        "pubYear": 1769,
+    },
+    # ---- English Literature: public-domain set texts ----------------------
+    {
+        "id": "lit-gutenberg-hardy",
+        "subject": "English Literature",
+        "title": "Far from the Madding Crowd — Thomas Hardy (Gutenberg #107)",
+        "url": "https://www.gutenberg.org/files/107/107-0.txt",
+        "publisher": "Project Gutenberg",
+        "licence_hint": "public domain",
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain Hardy novel; CSS novel text.",
+        "pubYear": 1874,
+    },
+    {
+        "id": "lit-gutenberg-wordsworth",
+        "subject": "English Literature",
+        "title": "Wordsworth's Poetical Works, vol. 1 — W. Knight ed. (Gutenberg #10219)",
+        "url": "https://www.gutenberg.org/files/10219/10219-0.txt",
+        "publisher": "Project Gutenberg",
+        "licence_hint": "public domain",
+        "decision_hint": "allowed",
+        "reason_hint": "Public-domain Wordsworth poems incl. Resolution and Independence.",
+        "pubYear": 1896,
+    },
+    # ---- GSA: food science -----------------------------------------------
+    {
+        "id": "gsa-nutrition-gov",
+        "subject": "General Science & Ability",
+        "title": "Nutrition.gov — federal nutrition guidance portal",
+        "url": "https://www.nutrition.gov/",
+        "publisher": "USDA / U.S. Department of Health and Human Services",
+        "licence_hint": "US government work",
+        "official": True,
+        "decision_hint": "allowed",
+        "reason_hint": "Official federal nutrition portal; food science topic.",
+    },
+    {
+        "id": "gsa-wikibooks-nutrition",
+        "subject": "General Science & Ability",
+        "title": "Nutrition — Wikibooks",
+        "url": "https://en.wikibooks.org/wiki/Nutrition",
+        "publisher": "Wikibooks contributors",
+        "licence_hint": "CC BY-SA 4.0",
+        "decision_hint": "allowed",
+        "reason_hint": "Open-licensed nutrition textbook; personal_only per CC BY-SA rule.",
     },
     # ---- Optional subjects: sciences & maths ------------------------------
     # NOTE: OpenStax textbooks are CC BY-NC-SA 4.0 (non-commercial +
@@ -1312,6 +1430,12 @@ def fetch_source(candidate: dict, pause: float = REQUEST_PAUSE_SECONDS) -> dict:
     for key in _OPTIONAL_FIELDS:
         if candidate.get(key):
             record[key] = candidate[key]
+    extra = list(record.get("extraSubjects") or [])
+    for subj in EXTRA_SUBJECT_OVERRIDES.get(record["id"], []):
+        if subj not in extra:
+            extra.append(subj)
+    if extra:
+        record["extraSubjects"] = extra
     pub_year = record.get("pubYear")
     if isinstance(pub_year, int):
         # "dated" = published more than 80 years ago — lessons built from

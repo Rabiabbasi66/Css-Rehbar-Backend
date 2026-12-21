@@ -280,6 +280,25 @@ def test_pick_sources_skips_syllabus_stub(tmp_path):
     assert [p["id"] for p in picked] == ["real"]
 
 
+def test_pick_sources_mpt_aliases_reuse_css_sources(tmp_path):
+    """MPT papers draw on the matching CSS subject's sources via the
+    declared SUBJECT_ALIASES map."""
+    raw = tmp_path
+    (raw / "eng.txt").write_text("essay composition grammar " * 50, encoding="utf-8")
+    sources = [
+        {"id": "eng", "subject": "English Essay", "savedAs": "eng.txt",
+         "title": "E", "url": "u"},
+    ]
+    topic = {"subject": "MPT English", "title": "English essay",
+             "text": "essay composition grammar"}
+    picked = lessons.pick_sources(topic, sources, raw_dir=raw)
+    assert [p["id"] for p in picked] == ["eng"]
+    # A subject with no alias must not see it.
+    topic2 = {"subject": "MPT Urdu", "title": "English essay",
+              "text": "essay composition grammar"}
+    assert lessons.pick_sources(topic2, sources, raw_dir=raw) == []
+
+
 def test_note_doc_draft_status_and_citations():
     topic = {"_id": "t-1", "subject": "Pakistan Affairs", "title": "Topic", "paper": "PA", "topicNumber": "1"}
     payload = {

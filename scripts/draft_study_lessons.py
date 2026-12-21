@@ -67,6 +67,22 @@ SCHOLAR_REVIEW_SUBJECTS = frozenset(
 
 EXCERPT_CHARS = 6000
 MAX_SOURCES_PER_TOPIC = 4
+# MPT papers reuse the matching CSS subject's sources (declared mapping,
+# not a guess): MPT English ≈ the three English papers, etc.
+SUBJECT_ALIASES = {
+    "MPT English": [
+        "English Essay",
+        "English Literature",
+        "English Precis & Composition",
+    ],
+    "MPT General Abilities": ["General Science & Ability"],
+    "MPT General Knowledge": [
+        "Current Affairs",
+        "Pakistan Affairs",
+        "General Science & Ability",
+    ],
+    "MPT Islamic Studies": ["Islamic Studies / Ethics"],
+}
 MAX_EXCERPT_CANDIDATES = 8
 _STOP = frozenset(
     "the and for with from that this its are was were has have had not but all any can will would should into over under between through about against during each other such than then them they there these those what when where which while who whom why how also been being does did done only very just more most some same both few own off out per via etc or of in on at to by as is it be an a no so".split()
@@ -207,13 +223,14 @@ def pick_sources(
     # ``incompleteText`` marks sources whose saved text is only a landing
     # page, navigation stub or first chapter — excerpting them produces
     # junk windows, so they never feed lesson drafts.
+    allowed_subjects = {subject, *(SUBJECT_ALIASES.get(subject) or [])}
     candidates = [
         s
         for s in sources
         if not s.get("incompleteText")
         and not s.get("noLessonExcerpts")
         and (
-            s.get("subject") == subject
+            s.get("subject") in allowed_subjects
             or subject in (s.get("extraSubjects") or [])
         )
     ]

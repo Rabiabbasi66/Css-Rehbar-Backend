@@ -239,6 +239,47 @@ def test_pick_sources_skips_incomplete_text(tmp_path):
     assert [p["id"] for p in picked] == ["full"]
 
 
+def test_pick_sources_extra_subjects_extends_mapping(tmp_path):
+    """extraSubjects lets a shared source (e.g. World Bank) feed a lesson
+    subject it was not originally tagged with — but only when its text
+    actually matches the topic keywords."""
+    raw = tmp_path
+    (raw / "wb.txt").write_text("economic growth inflation poverty " * 50, encoding="utf-8")
+    (raw / "unrel.txt").write_text("chemistry lab beaker " * 50, encoding="utf-8")
+    sources = [
+        {"id": "wb", "subject": "Current Affairs", "savedAs": "wb.txt",
+         "title": "WB", "url": "u", "extraSubjects": ["Pakistan Affairs"]},
+        {"id": "unrel", "subject": "Current Affairs", "savedAs": "unrel.txt",
+         "title": "Unrel", "url": "u"},
+    ]
+    topic = {"subject": "Pakistan Affairs", "title": "Economic conditions",
+             "text": "economic growth inflation"}
+    picked = lessons.pick_sources(topic, sources, raw_dir=raw)
+    assert [p["id"] for p in picked] == ["wb"]
+    # A different subject must NOT see the extraSubjects source.
+    topic2 = {"subject": "Islamic Studies", "title": "Economic conditions",
+              "text": "economic growth inflation"}
+    assert lessons.pick_sources(topic2, sources, raw_dir=raw) == []
+
+
+def test_pick_sources_skips_syllabus_stub(tmp_path):
+    """Syllabus/bibliography documents self-match topic keywords but are
+    not lesson content — they must never feed excerpts."""
+    raw = tmp_path
+    (raw / "syl.txt").write_text("economic conditions survey budget " * 50, encoding="utf-8")
+    (raw / "real.txt").write_text("economic conditions survey budget " * 50, encoding="utf-8")
+    sources = [
+        {"id": "syl", "subject": "Pakistan Affairs", "savedAs": "syl.txt",
+         "title": "Syllabus", "url": "u", "noLessonExcerpts": True},
+        {"id": "real", "subject": "Pakistan Affairs", "savedAs": "real.txt",
+         "title": "Real", "url": "u"},
+    ]
+    topic = {"subject": "Pakistan Affairs", "title": "Economic conditions",
+             "text": "economic conditions survey budget"}
+    picked = lessons.pick_sources(topic, sources, raw_dir=raw)
+    assert [p["id"] for p in picked] == ["real"]
+
+
 def test_note_doc_draft_status_and_citations():
     topic = {"_id": "t-1", "subject": "Pakistan Affairs", "title": "Topic", "paper": "PA", "topicNumber": "1"}
     payload = {

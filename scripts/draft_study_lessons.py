@@ -66,7 +66,7 @@ SCHOLAR_REVIEW_SUBJECTS = frozenset(
 )
 
 EXCERPT_CHARS = 6000
-MAX_SOURCES_PER_TOPIC = 3
+MAX_SOURCES_PER_TOPIC = 4
 MAX_EXCERPT_CANDIDATES = 8
 _STOP = frozenset(
     "the and for with from that this its are was were has have had not but all any can will would should into over under between through about against during each other such than then them they there these those what when where which while who whom why how also been being does did done only very just more most some same both few own off out per via etc or of in on at to by as is it be an a no so".split()
@@ -208,8 +208,14 @@ def pick_sources(
     # page, navigation stub or first chapter — excerpting them produces
     # junk windows, so they never feed lesson drafts.
     candidates = [
-        s for s in sources
-        if s.get("subject") == subject and not s.get("incompleteText")
+        s
+        for s in sources
+        if not s.get("incompleteText")
+        and not s.get("noLessonExcerpts")
+        and (
+            s.get("subject") == subject
+            or subject in (s.get("extraSubjects") or [])
+        )
     ]
     scored = []
     for src in candidates:

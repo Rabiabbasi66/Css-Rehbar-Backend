@@ -11,6 +11,8 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 os.environ["CORS_ORIGINS"] = "http://localhost:5173,http://127.0.0.1:5173"
+os.environ["RATE_LIMIT_ENABLED"] = "false"
+os.environ["APP_MODE"] = "production"
 
 import app.auth.dependencies as auth_dependencies  # noqa: E402
 from app.db import get_database  # noqa: E402

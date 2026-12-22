@@ -41,6 +41,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.config import get_settings  # noqa: E402
 from app.services.gemini_client import GeminiError, draft_lesson  # noqa: E402
+from app.services.network import (  # noqa: E402
+    friendly_network_error,
+    is_network_error,
+    is_transient_error,
+    transient_retry_delay,
+)
 from app.services.syllabus_topics import (  # noqa: E402
     SYLLABUS_TOPICS_COLLECTION,
     topic_keywords,
@@ -476,6 +482,7 @@ def run(args) -> dict:
         "drafted": 0,
         "notFound": 0,
         "failed": 0,
+        "transientFailures": 0,
         "stoppedByCap": False,
         "stoppedByTaggingPriority": False,
         "geminiConfigured": bool(api_key),
@@ -514,23 +521,62 @@ def run(args) -> dict:
             summary["stoppedByCap"] = True
             summary["stoppedByTaggingPriority"] = reserve > 0 and shared_used < cap
             break
-        _bump_calls(db, state)
-        summary["callsUsed"] += 1
-        try:
-            payload = draft_lesson(
-                api_key=api_key,
-                model=settings.gemini_model,
-                subject_title=topic.get("subject") or "",
-                topic_title=topic.get("title") or "",
-                topic_text=topic.get("text") or "",
-                sources=picked,
+        payload = None
+        error_text = ""
+        transient_attempts = 0
+        nontransient_attempts = 0
+        transient_failed = False
+        permanent_failed = False
+        # Transient network/DNS failures retry with backoff and do not use
+        # the daily Gemini quota or count as a permanent lesson failure.
+        while transient_attempts < 4 and nontransient_attempts < 1:
+            try:
+                payload = draft_lesson(
+                    api_key=api_key,
+                    model=settings.gemini_model,
+                    subject_title=topic.get("subject") or "",
+                    topic_title=topic.get("title") or "",
+                    topic_text=topic.get("text") or "",
+                    sources=picked,
+                )
+                _bump_calls(db, state)
+                summary["callsUsed"] += 1
+                break
+            except GeminiError as exc:
+                error_text = str(exc)[:200]
+                if is_transient_error(exc):
+                    transient_attempts += 1
+                    transient_failed = True
+                    permanent_failed = False
+                    if transient_attempts < 4:
+                        time.sleep(transient_retry_delay(exc, transient_attempts - 1))
+                        continue
+                    break
+                nontransient_attempts += 1
+                permanent_failed = True
+                transient_failed = False
+                _bump_calls(db, state)
+                summary["callsUsed"] += 1
+                break
+        if payload is None and transient_failed and not permanent_failed:
+            summary["transientFailures"] += 1
+            record_progress(
+                "draft-study-lessons",
+                status="running",
+                progress=(
+                    f"temporary network failure for {topic_id}; "
+                    "will retry on the next run"
+                ),
             )
-        except GeminiError as exc:
+            if pause > 0:
+                time.sleep(pause)
+            continue
+        if payload is None:
             summary["failed"] += 1
             record_progress(
                 "draft-study-lessons",
                 status="running",
-                progress=f"lesson draft failed for {topic_id}: {str(exc)[:120]}",
+                progress=f"lesson draft failed for {topic_id}: {error_text[:120]}",
             )
             if pause > 0:
                 time.sleep(pause)
@@ -578,13 +624,14 @@ def run(args) -> dict:
         finishedAt=utcnow_iso(),
         progress=(
             f"drafted={summary['drafted']} notFound={summary['notFound']} "
-            f"noSource={summary['noSource']} failed={summary['failed']}"
+            f"noSource={summary['noSource']} failed={summary['failed']} "
+            f"transient={summary['transientFailures']}"
         ),
     )
     return summary
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--subject", action="append", default=None)
     parser.add_argument("--topic-id", action="append", default=None,
@@ -593,8 +640,15 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(run(args), indent=2, ensure_ascii=False))
+    try:
+        print(json.dumps(run(args), indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        if is_network_error(exc):
+            print(friendly_network_error(exc), file=sys.stderr)
+            return 1
+        raise
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

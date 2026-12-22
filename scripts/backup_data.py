@@ -1,7 +1,10 @@
 import argparse
 import json
 import re
+import shutil
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,9 +17,17 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.config import get_settings  # noqa: E402
 from app.db import close_client, get_client  # noqa: E402
+from app.services.network import (  # noqa: E402
+    friendly_network_error,
+    is_network_error,
+    is_transient_error,
+    transient_retry_delay,
+)
 
 ATLAS_FREE_LIMIT_BYTES = 512 * 1024 * 1024
 DEFAULT_OUT_DIR = PROJECT_ROOT / "data" / "backups"
+BACKUP_BATCH_SIZE = 100
+BACKUP_MAX_ATTEMPTS = 4
 
 
 def _safe_filename(name: str) -> str:
@@ -79,6 +90,37 @@ def _unique_batch_dir(base_dir: Path, database: str, timestamp: datetime) -> Pat
     return candidate
 
 
+def _export_collection(collection, file_path: Path) -> int:
+    """Write one collection as JSONL in small cursor batches.
+
+    Transient Atlas/network failures restart that collection's file; a
+    permanent failure raises immediately so the caller can remove the
+    incomplete temporary backup directory.
+    """
+    last_error: Exception | None = None
+    for attempt in range(BACKUP_MAX_ATTEMPTS):
+        count = 0
+        try:
+            with file_path.open("w", encoding="utf-8", newline="\n") as handle:
+                cursor = collection.find({}, batch_size=BACKUP_BATCH_SIZE)
+                for document in cursor:
+                    handle.write(dumps(document, ensure_ascii=False) + "\n")
+                    count += 1
+            return count
+        except Exception as exc:
+            last_error = exc
+            try:
+                file_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if not is_transient_error(exc) or attempt == BACKUP_MAX_ATTEMPTS - 1:
+                raise
+            time.sleep(transient_retry_delay(exc, attempt))
+    if last_error is not None:
+        raise last_error
+    return 0
+
+
 def backup_database(db, out_dir: Path, *, now: datetime | None = None) -> dict:
     timestamp = now or datetime.now(timezone.utc)
     if timestamp.tzinfo is None:
@@ -86,59 +128,65 @@ def backup_database(db, out_dir: Path, *, now: datetime | None = None) -> dict:
     timestamp = timestamp.astimezone(timezone.utc)
 
     base_dir = Path(out_dir)
-    batch_dir = _unique_batch_dir(base_dir, db.name, timestamp)
-    batch_dir.mkdir(parents=True, exist_ok=False)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    # Write to a hidden sibling first and rename only after every collection
+    # and the manifest are complete, so a failed run never looks like a
+    # finished backup folder.
+    temp_dir = Path(tempfile.mkdtemp(prefix=".incomplete-backup-", dir=base_dir))
+    try:
+        stats = collect_db_stats(db)
+        collections = {}
+        used_filenames = set()
+        total_bytes = 0
+        total_documents = 0
 
-    stats = collect_db_stats(db)
-    collections = {}
-    used_filenames = set()
-    total_bytes = 0
-    total_documents = 0
+        for collection_name in sorted(db.list_collection_names()):
+            if collection_name.startswith("system."):
+                continue
+            filename = _safe_filename(collection_name)
+            if filename in used_filenames:
+                stem = filename[:-6]
+                index = 1
+                while f"{stem}-{index}.jsonl" in used_filenames:
+                    index += 1
+                filename = f"{stem}-{index}.jsonl"
+            used_filenames.add(filename)
 
-    for collection_name in sorted(db.list_collection_names()):
-        if collection_name.startswith("system."):
-            continue
-        filename = _safe_filename(collection_name)
-        if filename in used_filenames:
-            stem = filename[:-6]
-            index = 1
-            while f"{stem}-{index}.jsonl" in used_filenames:
-                index += 1
-            filename = f"{stem}-{index}.jsonl"
-        used_filenames.add(filename)
+            file_path = temp_dir / filename
+            count = _export_collection(db[collection_name], file_path)
+            file_bytes = file_path.stat().st_size
+            total_bytes += file_bytes
+            total_documents += count
+            collections[collection_name] = {
+                "file": filename,
+                "documents": count,
+                "bytes": file_bytes,
+            }
 
-        file_path = batch_dir / filename
-        count = 0
-        with file_path.open("w", encoding="utf-8", newline="\n") as handle:
-            for document in db[collection_name].find({}):
-                handle.write(dumps(document, ensure_ascii=False) + "\n")
-                count += 1
-        file_bytes = file_path.stat().st_size
-        total_bytes += file_bytes
-        total_documents += count
-        collections[collection_name] = {
-            "file": filename,
-            "documents": count,
-            "bytes": file_bytes,
+        manifest = {
+            "formatVersion": 1,
+            "exportedAt": timestamp.isoformat().replace("+00:00", "Z"),
+            "database": db.name,
+            "format": "MongoDB Extended JSON Lines (one document per line)",
+            "collections": collections,
+            "totalDocuments": total_documents,
+            "backupBytes": total_bytes,
+            "dbStats": stats,
+            "storageBudget": storage_budget(stats),
         }
+        (temp_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
 
-    manifest = {
-        "formatVersion": 1,
-        "exportedAt": timestamp.isoformat().replace("+00:00", "Z"),
-        "database": db.name,
-        "format": "MongoDB Extended JSON Lines (one document per line)",
-        "collections": collections,
-        "totalDocuments": total_documents,
-        "backupBytes": total_bytes,
-        "dbStats": stats,
-        "storageBudget": storage_budget(stats),
-    }
+        batch_dir = _unique_batch_dir(base_dir, db.name, timestamp)
+        temp_dir.rename(batch_dir)
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
     manifest_path = batch_dir / "manifest.json"
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
     return {
         "batchDir": str(batch_dir),
         "manifestPath": str(manifest_path),
@@ -182,6 +230,11 @@ def main(argv: list[str] | None = None) -> int:
             }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
+    except Exception as exc:
+        if is_network_error(exc):
+            print(friendly_network_error(exc), file=sys.stderr)
+            return 1
+        raise
     finally:
         close_client()
 

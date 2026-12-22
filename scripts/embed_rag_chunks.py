@@ -49,6 +49,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.config import get_settings  # noqa: E402
 from app.services import gemini_client  # noqa: E402
+from app.services.network import (  # noqa: E402
+    friendly_network_error,
+    is_network_error,
+    is_transient_error,
+    transient_retry_delay,
+)
 from scripts.build_rag_chunks import RAG_CHUNKS_COLLECTION  # noqa: E402
 from scripts.build_source_library import BLOCKED_SOURCE_IDS  # noqa: E402
 
@@ -56,6 +62,17 @@ STATE_ID = "rag-embed"
 MAX_DB_MB = 250
 BYTES_PER_DIM = 4  # float32
 OVERHEAD_FACTOR = 1.15  # BSON/doc overhead estimate
+MONGO_BATCH_SIZE = 100
+_PENDING_PROJECTION = {
+    "_id": 1,
+    "kind": 1,
+    "subject": 1,
+    "text": 1,
+    "chunkHash": 1,
+    "embedHash": 1,
+    "sourceId": 1,
+    "use_scope": 1,
+}
 
 # Compulsory CSS subjects + the five MPT papers — their sources embed
 # before optional-subject sources (owner priority order).
@@ -132,6 +149,10 @@ def _db_size_mb(db) -> float:
         return -1.0
 
 
+def _find_chunks(col, query: dict):
+    return col.find(query, _PENDING_PROJECTION).batch_size(MONGO_BATCH_SIZE)
+
+
 def collect_pending(db, app_mode: str) -> tuple[list[dict], dict]:
     """Return (pending chunks needing embedding, stats)."""
     col = db[RAG_CHUNKS_COLLECTION]
@@ -141,7 +162,7 @@ def collect_pending(db, app_mode: str) -> tuple[list[dict], dict]:
     skipped_scope = 0
     skipped_blocked = 0
     hash_mismatch = 0
-    for doc in col.find(_pending_query(app_mode), {"embedding": 0}):
+    for doc in _find_chunks(col, _pending_query(app_mode)):
         if doc.get("embedHash") and doc.get("embedHash") != doc.get("chunkHash"):
             hash_mismatch += 1
         if app_mode == "production" and doc.get("use_scope") == "personal_only":
@@ -154,9 +175,9 @@ def collect_pending(db, app_mode: str) -> tuple[list[dict], dict]:
             continue
         pending.append(doc)
     # docs WITH embedding but stale embedHash also need re-embedding
-    for doc in col.find(
+    for doc in _find_chunks(
+        col,
         {"embedding": {"$exists": True}, "embedHash": {"$exists": True}},
-        {"embedding": 0},
     ):
         if doc.get("embedHash") != doc.get("chunkHash"):
             if app_mode == "production" and doc.get("use_scope") == "personal_only":
@@ -299,9 +320,11 @@ def run(args) -> dict:
                 break
             except gemini_client.GeminiError as exc:
                 msg = str(exc)
-                if "429" in msg and attempt < 3:
-                    # per-minute quota: wait for the window to reset
-                    time.sleep(70)
+                if attempt < 3 and ("429" in msg or is_transient_error(exc)):
+                    # Rate limits wait for the per-minute window; other
+                    # transient network/DNS failures use exponential backoff.
+                    delay = 70.0 if "429" in msg else transient_retry_delay(exc, attempt)
+                    time.sleep(delay)
                     continue
                 errors.append(msg[:300])
                 break
@@ -357,7 +380,7 @@ def run(args) -> dict:
     return summary
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true",
                         help="Run the real embedding job (default: dry-run).")
@@ -367,8 +390,15 @@ def main() -> None:
     parser.add_argument("--subject", action="append", default=None,
                         help="Only embed chunks of this subject; repeatable.")
     args = parser.parse_args()
-    print(json.dumps(run(args), indent=2, ensure_ascii=False))
+    try:
+        print(json.dumps(run(args), indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        if is_network_error(exc):
+            print(friendly_network_error(exc), file=sys.stderr)
+            return 1
+        raise
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -41,6 +41,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.config import get_settings  # noqa: E402
 from app.services.gemini_client import GeminiError, tag_questions_batch  # noqa: E402
+from app.services.network import (  # noqa: E402
+    friendly_network_error,
+    is_network_error,
+    is_transient_error,
+    transient_retry_delay,
+)
 from app.services.syllabus_topics import (  # noqa: E402
     SYLLABUS_TOPICS_COLLECTION,
     tag_with_topics,
@@ -393,6 +399,8 @@ def run(args) -> dict:
         "aiTagged": 0,
         "aiFailed": 0,
         "aiInvalid": 0,
+        "aiTransientBatches": 0,
+        "aiTransientQuestions": 0,
         "stoppedByCap": False,
     }
 
@@ -452,14 +460,21 @@ def run(args) -> dict:
             ]
             results = None
             error_text = ""
-            # An invalid/unusable reply gets exactly one retry (each attempt
-            # counts toward the daily cap), then the batch is marked failed.
-            for attempt in range(2):
+            transient_attempts = 0
+            nontransient_attempts = 0
+            transient_failed = False
+            permanent_failed = False
+            # Invalid/unusable replies get one retry; transient network/DNS
+            # failures get exponential backoff, do not consume the daily AI
+            # quota, and leave the question pending instead of failed.
+            while (
+                transient_attempts < 4
+                and nontransient_attempts < 2
+                and transient_attempts + nontransient_attempts < 6
+            ):
                 if cap > 0 and int(state.get("calls") or 0) >= cap:
                     summary["stoppedByCap"] = True
                     break
-                _increment_ai_calls(db, state)
-                summary["aiCallsUsed"] += 1
                 try:
                     results = tag_questions_batch(
                         api_key=api_key,
@@ -469,16 +484,43 @@ def run(args) -> dict:
                         items=items,
                     )
                     error_text = ""
+                    _increment_ai_calls(db, state)
+                    summary["aiCallsUsed"] += 1
                     break
                 except GeminiError as exc:
                     error_text = str(exc)[:200]
                     results = None
-                    if attempt == 0 and pause > 0:
-                        time.sleep(pause)
+                    if is_transient_error(exc):
+                        transient_attempts += 1
+                        transient_failed = True
+                        permanent_failed = False
+                        if transient_attempts < 4:
+                            time.sleep(
+                                transient_retry_delay(exc, transient_attempts - 1)
+                            )
+                            continue
+                        break
+                    nontransient_attempts += 1
+                    permanent_failed = True
+                    transient_failed = False
+                    _increment_ai_calls(db, state)
+                    summary["aiCallsUsed"] += 1
+                    if nontransient_attempts < 2:
+                        if pause > 0:
+                            time.sleep(pause)
+                        continue
+                    break
             if results is None and summary["stoppedByCap"]:
                 break
             if pause > 0:
                 time.sleep(pause)
+
+            if results is None and transient_failed and not permanent_failed:
+                summary["aiTransientBatches"] += 1
+                summary["aiTransientQuestions"] += sum(
+                    len(group["docs"]) for group in batch["groups"].values()
+                )
+                continue
 
             if results is None:
                 for group in batch["groups"].values():
@@ -609,7 +651,7 @@ def run(args) -> dict:
     return summary
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ai", action="store_true", help="Enable Gemini API calls.")
     parser.add_argument("--dry-run", action="store_true")
@@ -618,11 +660,18 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0)
     args = parser.parse_args()
 
-    summary = run(args)
+    try:
+        summary = run(args)
+    except Exception as exc:
+        if is_network_error(exc):
+            print(friendly_network_error(exc), file=sys.stderr)
+            return 1
+        raise
     for warning in summary.get("warnings") or []:
         print(f"WARNING: {warning}", file=sys.stderr)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

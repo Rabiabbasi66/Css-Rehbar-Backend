@@ -28,6 +28,11 @@ class Settings(BaseSettings):
 
     mongodb_uri: SecretStr = SecretStr("")
     mongodb_db_name: str = "css_rehbar"
+    mongodb_server_selection_timeout_ms: int = Field(default=20000, ge=100, le=300000)
+    mongodb_connect_timeout_ms: int = Field(default=20000, ge=100, le=300000)
+    mongodb_socket_timeout_ms: int = Field(default=60000, ge=100, le=300000)
+    mongodb_dns_servers: str = ""
+    mongodb_dns_fallback_servers: str = "1.1.1.1,1.0.0.1"
 
     firebase_project_id: str | None = None
     google_application_credentials: str | None = None
@@ -91,6 +96,16 @@ class Settings(BaseSettings):
         if cleaned not in ("personal", "production"):
             raise ValueError("APP_MODE must be 'personal' or 'production'.")
         return cleaned
+
+    @field_validator("mongodb_dns_servers", "mongodb_dns_fallback_servers")
+    @classmethod
+    def validate_dns_servers(cls, value: str) -> str:
+        servers = [
+            part.strip()
+            for part in (value or "").replace(";", ",").split(",")
+            if part.strip()
+        ]
+        return ",".join(servers)
 
     @field_validator("allowed_emails")
     @classmethod

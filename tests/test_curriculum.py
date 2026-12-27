@@ -99,3 +99,66 @@ def test_get_curriculum_returns_empty_list_before_seed(
     response = api_client.get("/api/curriculum", headers=auth_header("token-a"))
     assert response.status_code == 200
     assert response.json() == {"subjects": []}
+
+
+def _ca_note(note_id, **overrides):
+    note = {
+        "_id": note_id,
+        "subject": "Current Affairs",
+        "status": "ai_draft",
+        "title": f"Note {note_id}",
+        "body": "Draft body.",
+        "keyPoints": ["Point one"],
+        "citations": [
+            {"title": "Economic Survey of Pakistan", "year": 2025, "url": "https://example.pk"}
+        ],
+        "sourceScope": "production_ok",
+        "updatedAt": "2026-01-01T00:00:00Z",
+    }
+    note.update(overrides)
+    return note
+
+
+def test_current_affairs_requires_verified_user(api_client: TestClient, token_verifier) -> None:
+    response = api_client.get("/api/current-affairs")
+    assert response.status_code == 401
+
+    allow_user(token_verifier, token="unverified", verified=False)
+    response = api_client.get("/api/current-affairs", headers=auth_header("unverified"))
+    assert response.status_code == 403
+
+
+def test_current_affairs_lists_only_dated_official_notes(
+    api_client: TestClient, token_verifier, mongo_db
+) -> None:
+    mongo_db.study_notes.insert_many(
+        [
+            _ca_note("ca-ok"),
+            # Production mode (APP_MODE=production in tests) hides personal_only.
+            _ca_note("ca-personal", sourceScope="personal_only"),
+            # Notes without a dated citation are never shown as current affairs.
+            _ca_note("ca-undated", citations=[{"title": "Undated source"}]),
+            _ca_note("ca-other-subject", subject="Pakistan Affairs"),
+            _ca_note("ca-not-draft", status="not_found"),
+        ]
+    )
+    allow_user(token_verifier)
+
+    response = api_client.get("/api/current-affairs", headers=auth_header("token-a"))
+    assert response.status_code == 200
+    articles = response.json()["articles"]
+    assert [article["id"] for article in articles] == ["ca-ok"]
+    article = articles[0]
+    assert article["title"] == "Note ca-ok"
+    assert article["source"] == "Economic Survey of Pakistan"
+    assert article["date"] == "2025"
+    assert article["mcqs"] == []
+
+
+def test_current_affairs_empty_when_no_real_sources(
+    api_client: TestClient, token_verifier
+) -> None:
+    allow_user(token_verifier)
+    response = api_client.get("/api/current-affairs", headers=auth_header("token-a"))
+    assert response.status_code == 200
+    assert response.json() == {"articles": []}

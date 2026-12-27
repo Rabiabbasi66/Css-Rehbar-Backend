@@ -12,6 +12,11 @@ serviceAccountKey.json
 *.pem
 *.p12
 
+# Local data, backups and PDFs (never commit)
+/data/
+*.pdf
+*.PDF
+
 # Python / local artifacts
 .venv/
 __pycache__/

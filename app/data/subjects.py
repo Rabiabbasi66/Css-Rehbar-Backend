@@ -216,3 +216,40 @@ def validate_optional_selection(selected_ids: list[str]) -> SelectionValidation:
         remaining_marks=MAX_OPTIONAL_MARKS - marks,
         errors=tuple(errors),
     )
+
+def list_all_subjects() -> list[dict]:
+    subjects: list[dict] = [
+        {
+            "id": subject["id"],
+            "code": subject["code"],
+            "title": subject["title"],
+            "marks": subject["marks"],
+            "category": "compulsory",
+            "group": "Compulsory",
+        }
+        for subject in COMPULSORY_SUBJECTS
+    ]
+    for group_index, group in enumerate(OPTIONAL_GROUPS, start=1):
+        for subject_index, subject in enumerate(group["subjects"], start=1):
+            subjects.append(
+                {
+                    "id": subject["id"],
+                    "code": f"OP-{group_index:02d}-{subject_index:02d}",
+                    "title": subject["title"],
+                    "marks": subject["marks"],
+                    "category": "optional",
+                    "group": group["name"],
+                }
+            )
+    return subjects
+
+
+_SUBJECT_BY_TITLE: dict[str, dict] = {
+    subject["title"].strip().lower(): subject for subject in list_all_subjects()
+}
+
+
+def find_subject_by_title(title: str) -> dict | None:
+    if not isinstance(title, str):
+        return None
+    return _SUBJECT_BY_TITLE.get(title.strip().lower())

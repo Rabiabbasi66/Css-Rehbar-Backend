@@ -27,6 +27,8 @@ def seed_user(mongo_db, uid="uid-delete", email="delete@example.com"):
     mongo_db.study_plans.insert_one({"uid": uid, "selectedOptionalIds": ["physics"]})
     mongo_db.mistakes.insert_one({"uid": uid, "mcqId": "m1"})
     mongo_db.bookmarks.insert_one({"uid": uid, "itemId": "b1"})
+    mongo_db.exam_attempts.insert_one({"_id": "att-delete", "uid": uid, "status": "submitted"})
+    mongo_db.weak_areas.insert_one({"_id": uid, "uid": uid, "weakSectionIds": ["english"]})
     mongo_db.users.insert_one(
         {
             "_id": "someone-else",
@@ -73,6 +75,8 @@ def test_delete_removes_mongodb_data_and_firebase_user(
     assert mongo_db.study_plans.count_documents({"uid": "uid-delete"}) == 0
     assert mongo_db.mistakes.count_documents({"uid": "uid-delete"}) == 0
     assert mongo_db.bookmarks.count_documents({"uid": "uid-delete"}) == 0
+    assert mongo_db.exam_attempts.count_documents({"uid": "uid-delete"}) == 0
+    assert mongo_db.weak_areas.count_documents({"uid": "uid-delete"}) == 0
 
     # Another user's data is untouched.
     assert mongo_db.users.find_one({"_id": "someone-else"}) is not None

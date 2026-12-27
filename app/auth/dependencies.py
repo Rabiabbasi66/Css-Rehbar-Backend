@@ -1,6 +1,6 @@
 import logging
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from firebase_admin import auth as firebase_auth
 
@@ -20,6 +20,7 @@ def _unauthorized(message: str = "Authentication required. Please log in.") -> A
 
 
 def get_token_identity(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> TokenIdentity:
     if (
@@ -74,13 +75,22 @@ def get_token_identity(
     if not name and email:
         name = email.split("@")[0]
 
-    return TokenIdentity(
+    identity = TokenIdentity(
         uid=raw_uid.strip(),
         email=email,
         name=name or "Candidate",
         email_verified=email_verified,
         provider=provider,
     )
+
+    settings = request.app.state.settings
+    if settings.app_mode == "personal" and not settings.is_email_allowed(identity.email):
+        raise AppError(
+            403,
+            "EMAIL_NOT_ALLOWED",
+            "This app is in personal mode. This email is not on the allowed list.",
+        )
+    return identity
 
 
 def get_current_user(

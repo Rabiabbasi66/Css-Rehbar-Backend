@@ -8,6 +8,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.admin import router as admin_router
 from app.api.curriculum import router as curriculum_router
+from app.api.current_affairs import router as current_affairs_router
 from app.api.health import router as health_router
 from app.api.me import router as me_router
 from app.api.notebook import router as notebook_router
@@ -157,6 +158,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(admin_router, prefix="/api")
     app.include_router(study_plan_router, prefix="/api")
     app.include_router(curriculum_router, prefix="/api")
+    app.include_router(current_affairs_router, prefix="/api")
     app.include_router(notebook_router, prefix="/api")
     app.include_router(past_papers_router, prefix="/api")
     app.include_router(tests_router, prefix="/api")

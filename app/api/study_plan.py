@@ -41,8 +41,11 @@ def put_study_plan_subjects(
 
 
 @router.get("/study-plan/level-test")
-def get_level_test(user: dict = Depends(get_verified_user)) -> dict:
-    return {"questions": public_level_test_questions()}
+def get_level_test(
+    user: dict = Depends(get_verified_user),
+    db=Depends(get_database),
+) -> dict:
+    return {"questions": public_level_test_questions(db)}
 
 
 @router.post("/study-plan/level-test")

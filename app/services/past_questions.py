@@ -138,6 +138,57 @@ def count_questions(db) -> int:
         return -1
 
 
+def question_counts_by_paper(db) -> dict[str, int]:
+    """Question count per paper id, for the past-papers list endpoint."""
+    pipeline = [
+        {"$group": {"_id": "$paperId", "count": {"$sum": 1}}},
+    ]
+    try:
+        rows = db[PAST_QUESTIONS_COLLECTION].aggregate(pipeline)
+        return {str(row["_id"]): int(row["count"]) for row in rows}
+    except Exception:
+        logger.exception("Failed to count questions per paper")
+        return {}
+
+
+def serialize_past_question(document: dict) -> dict:
+    """Public question shape — never includes internal tag/pipeline fields."""
+    return {
+        "id": str(document.get("_id") or ""),
+        "number": document.get("number"),
+        "questionType": document.get("questionType") or "descriptive",
+        "section": document.get("section") or "",
+        "marks": document.get("marks"),
+        "page": document.get("page"),
+        "text": document.get("text") or "",
+        "options": list(document.get("options") or []),
+        "subparts": list(document.get("subparts") or []),
+        "answerStatus": document.get("answerStatus") or "not_applicable",
+        "topicTitle": document.get("topicTitle") or None,
+        "tagStatus": document.get("tagStatus") or TAG_STATUS_UNTAGGED,
+    }
+
+
+def list_questions_for_paper(db, paper_id: str) -> list[dict]:
+    """All extracted questions of one paper, in paper order."""
+    try:
+        documents = list(
+            db[PAST_QUESTIONS_COLLECTION]
+            .find({"paperId": paper_id})
+            .sort([("seq", 1), ("_id", 1)])
+        )
+    except Exception:
+        logger.exception("Failed to load questions for paper %s", paper_id)
+        from app.errors import AppError
+
+        raise AppError(
+            503,
+            "DATABASE_UNAVAILABLE",
+            "The database is temporarily unavailable. Please try again.",
+        )
+    return [serialize_past_question(doc) for doc in documents]
+
+
 def topic_frequency(db) -> list[dict]:
     """Topic counts grouped by subject, year and topic (code-computed)."""
     pipeline = [

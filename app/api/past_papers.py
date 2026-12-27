@@ -4,8 +4,14 @@ from fastapi import APIRouter, Depends, Query, Response
 
 from app.auth.dependencies import get_verified_user
 from app.db import get_database
-from app.services.content_service import list_past_papers, read_past_paper_file
+from app.services.content_service import (
+    get_past_paper_document,
+    list_past_papers,
+    read_past_paper_file,
+    serialize_past_paper,
+)
 from app.services.file_storage import FileStorage, get_file_storage
+from app.services.past_questions import list_questions_for_paper
 
 router = APIRouter(tags=["past-papers"])
 
@@ -23,6 +29,19 @@ def get_past_papers(
     db=Depends(get_database),
 ) -> dict:
     return {"papers": list_past_papers(db, subject=subject, year=year)}
+
+
+@router.get("/past-papers/{paper_id}/questions")
+def get_past_paper_questions(
+    paper_id: str,
+    user: dict = Depends(get_verified_user),
+    db=Depends(get_database),
+) -> dict:
+    document = get_past_paper_document(db, paper_id)
+    return {
+        "paper": serialize_past_paper(document),
+        "questions": list_questions_for_paper(db, paper_id),
+    }
 
 
 @router.get("/past-papers/{paper_id}/file")

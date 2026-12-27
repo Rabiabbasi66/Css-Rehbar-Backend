@@ -13,41 +13,52 @@ DEFAULT_TARGET_EXAM_DATE = "2027-02-15"
 TOTAL_PLANNED_UNITS = 12
 NEXT_TEST_TITLE = "Compulsory Baseline Diagnostic (20 MCQs)"
 
-LEVEL_TEST_QUESTIONS = (
-    {
-        "id": "lt-1",
-        "area": "English Precis",
-        "prompt": "Select the grammatically accurate sentence:",
-        "options": [
-            "Scarcely had the session begun than the delegates raised objections.",
-            "Scarcely had the session begun when the delegates raised objections.",
-            "Scarcely the session had begun when the delegates raised objections.",
-        ],
-        "correctIndex": 1,
-    },
-    {
-        "id": "lt-2",
-        "area": "Pakistan Affairs",
-        "prompt": "The Objectives Resolution was passed by the Constituent Assembly in:",
-        "options": ["March 1949", "August 1951", "March 1956"],
-        "correctIndex": 0,
-    },
-    {
-        "id": "lt-3",
-        "area": "General Ability",
-        "prompt": "If 40% of a candidate’s study hours (30 hrs/week) go to Essay & Precis, how many hours is that?",
-        "options": ["10 hours", "12 hours", "15 hours"],
-        "correctIndex": 1,
-    },
-    {
-        "id": "lt-4",
-        "area": "Current Affairs",
-        "prompt": "Which body oversees Pakistan’s inter-provincial water apportionment under the 1991 Accord?",
-        "options": ["IRSA (Indus River System Authority)", "NEPRA", "OGRA"],
-        "correctIndex": 0,
-    },
-)
-_LEVEL_TEST_KEYS = {question["id"]: question for question in LEVEL_TEST_QUESTIONS}
+LEVEL_TEST_SIZE = 4
+ADMIN_MCQS_COLLECTION = "admin_mcqs"
+
+
+def _level_test_pool(db) -> list[dict]:
+    """Real reviewed MCQs for the baseline level check.
+
+    Only admin-approved questions qualify: past-paper questions have no
+    answer key yet, so they can never power a scored diagnostic. When fewer
+    than four approved questions exist the check stays hidden.
+    """
+    try:
+        documents = list(
+            db[ADMIN_MCQS_COLLECTION]
+            .find({"status": "approved"})
+            .sort([("createdAt", 1), ("_id", 1)])
+            .limit(200)
+        )
+    except Exception:
+        logger.exception("Failed to load level test pool")
+        return []
+    pool = []
+    for doc in documents:
+        options = doc.get("options") or []
+        correct = doc.get("correctIndex")
+        prompt = (doc.get("prompt") or "").strip()
+        if len(options) < 2 or not prompt:
+            continue
+        if (
+            not isinstance(correct, int)
+            or isinstance(correct, bool)
+            or not (0 <= correct < len(options))
+        ):
+            continue
+        pool.append(
+            {
+                "id": str(doc.get("_id") or doc.get("id") or ""),
+                "area": doc.get("subject") or "General",
+                "prompt": prompt,
+                "options": [str(option) for option in options],
+                "correctIndex": correct,
+            }
+        )
+        if len(pool) >= LEVEL_TEST_SIZE:
+            break
+    return pool if len(pool) >= LEVEL_TEST_SIZE else []
 
 
 def utc_now() -> datetime:
@@ -96,16 +107,17 @@ class LevelTestSubmission(BaseModel):
         if self.skipped:
             self.answers = {}
             return self
-        if len(self.answers) > len(LEVEL_TEST_QUESTIONS):
+        if len(self.answers) > 8:
             raise ValueError("Too many level test answers submitted.")
         for question_id, option_index in self.answers.items():
-            question = _LEVEL_TEST_KEYS.get(question_id)
-            if question is None:
-                raise ValueError(f"Unknown level test question: {question_id}")
-            if isinstance(option_index, bool) or not isinstance(option_index, int):
+            if not isinstance(question_id, str) or not (1 <= len(question_id) <= 120):
+                raise ValueError("Invalid level test question id.")
+            if (
+                isinstance(option_index, bool)
+                or not isinstance(option_index, int)
+                or option_index < 0
+            ):
                 raise ValueError("Level test answers must be option numbers.")
-            if option_index < 0 or option_index >= len(question["options"]):
-                raise ValueError(f"Invalid option for level test question: {question_id}")
         return self
 
 
@@ -247,7 +259,11 @@ def update_subject_selection(db, uid: str, payload: SubjectSelectionUpdate) -> d
         )
 
     current = get_or_create_plan(db, uid)
-    next_step = "dashboard" if current.get("levelTestResult") else "level-test"
+    next_step = (
+        "dashboard"
+        if current.get("levelTestResult") or not _level_test_pool(db)
+        else "level-test"
+    )
     updated = _update_plan(
         db,
         uid,
@@ -259,7 +275,7 @@ def update_subject_selection(db, uid: str, payload: SubjectSelectionUpdate) -> d
     return serialize_plan(updated)
 
 
-def public_level_test_questions() -> list[dict]:
+def public_level_test_questions(db) -> list[dict]:
     return [
         {
             "id": question["id"],
@@ -267,7 +283,7 @@ def public_level_test_questions() -> list[dict]:
             "prompt": question["prompt"],
             "options": list(question["options"]),
         }
-        for question in LEVEL_TEST_QUESTIONS
+        for question in _level_test_pool(db)
     ]
 
 
@@ -275,18 +291,38 @@ def submit_level_test(db, uid: str, payload: LevelTestSubmission) -> dict:
     if payload.skipped:
         result = {"skipped": True, "level": "Not assessed yet"}
     else:
-        score = 0
-        for question in LEVEL_TEST_QUESTIONS:
-            if payload.answers.get(question["id"]) == question["correctIndex"]:
-                score += 1
-        total = len(LEVEL_TEST_QUESTIONS)
-        if score >= 3:
-            level = "Strong Foundation"
-        elif score == 2:
-            level = "Developing"
+        pool = _level_test_pool(db)
+        if not pool:
+            result = {"skipped": True, "level": "Not assessed yet"}
         else:
-            level = "Needs Core Review"
-        result = {"skipped": False, "score": score, "total": total, "level": level}
+            by_id = {question["id"]: question for question in pool}
+            for question_id, option_index in payload.answers.items():
+                question = by_id.get(question_id)
+                if question is None:
+                    raise AppError(
+                        422,
+                        "VALIDATION_ERROR",
+                        "Unknown level test question.",
+                    )
+                if option_index >= len(question["options"]):
+                    raise AppError(
+                        422,
+                        "VALIDATION_ERROR",
+                        "Invalid option for level test question.",
+                    )
+            score = sum(
+                1
+                for question_id, option_index in payload.answers.items()
+                if by_id[question_id]["correctIndex"] == option_index
+            )
+            total = len(pool)
+            if score >= 3:
+                level = "Strong Foundation"
+            elif score == 2:
+                level = "Developing"
+            else:
+                level = "Needs Core Review"
+            result = {"skipped": False, "score": score, "total": total, "level": level}
 
     updated = _update_plan(
         db,

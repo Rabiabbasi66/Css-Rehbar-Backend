@@ -163,6 +163,107 @@ def test_admin_upload_stores_sha256(mongo_db, local_storage) -> None:
     assert stored["sha256"] == hashlib.sha256(PDF_BYTES).hexdigest()
 
 
+def test_past_paper_questions_endpoint(
+    api_client, token_verifier, mongo_db, local_storage
+) -> None:
+    admin_token = allow_admin(token_verifier, mongo_db)
+    created = upload_pdf(api_client, admin_token).json()
+    paper_id = created["id"]
+
+    # No extracted questions yet -> empty list, count 0 on the paper list.
+    student_headers = auth_header(allow_student(token_verifier))
+    empty = api_client.get(
+        f"/api/past-papers/{paper_id}/questions", headers=student_headers
+    )
+    assert empty.status_code == 200
+    assert empty.json()["paper"]["id"] == paper_id
+    assert empty.json()["questions"] == []
+
+    papers = api_client.get("/api/past-papers", headers=student_headers).json()
+    assert papers["papers"][0]["questionCount"] == 0
+
+    mongo_db.past_questions.insert_many(
+        [
+            {
+                "_id": f"{paper_id}#0001",
+                "paperId": paper_id,
+                "seq": 1,
+                "number": 1,
+                "questionType": "descriptive",
+                "section": "Section A",
+                "marks": 10,
+                "page": 1,
+                "text": "Discuss the Ideology of Pakistan.",
+                "options": [],
+                "subparts": [],
+                "answerStatus": "not_applicable",
+                "topicTitle": "Ideology of Pakistan",
+                "tagStatus": "ai",
+                "subject": "Pakistan Affairs",
+                "year": 2024,
+            },
+            {
+                "_id": f"{paper_id}#0002",
+                "paperId": paper_id,
+                "seq": 2,
+                "number": 2,
+                "questionType": "mcq",
+                "section": "Section B",
+                "marks": 1,
+                "page": 2,
+                "text": "Which body frames the budget?",
+                "options": ["NA", "Senate", "President", "Cabinet"],
+                "subparts": [],
+                "answerStatus": "no_answer",
+                "topicTitle": None,
+                "tagStatus": "untagged",
+                "subject": "Pakistan Affairs",
+                "year": 2024,
+            },
+        ]
+    )
+
+    res = api_client.get(
+        f"/api/past-papers/{paper_id}/questions", headers=student_headers
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["questions"]) == 2
+    first, second = body["questions"]
+    assert first["number"] == 1
+    assert first["answerStatus"] == "not_applicable"
+    assert first["topicTitle"] == "Ideology of Pakistan"
+    assert second["questionType"] == "mcq"
+    assert second["answerStatus"] == "no_answer"
+    assert second["options"] == ["NA", "Senate", "President", "Cabinet"]
+    # Internal pipeline fields must not leak.
+    assert "tagSource" not in first and "parserVersion" not in first
+
+    papers = api_client.get("/api/past-papers", headers=student_headers).json()
+    assert papers["papers"][0]["questionCount"] == 2
+
+    # Auth guard mirrors the other past-paper routes.
+    assert api_client.get(f"/api/past-papers/{paper_id}/questions").status_code == 401
+    token_verifier.allow(
+        "unverified-q-token",
+        make_claims(
+            uid="uid-unverified-q",
+            email="unverified-q@example.com",
+            email_verified=False,
+        ),
+    )
+    denied = api_client.get(
+        f"/api/past-papers/{paper_id}/questions",
+        headers=auth_header("unverified-q-token"),
+    )
+    assert denied.status_code == 403
+    missing = api_client.get(
+        "/api/past-papers/pp-does-not-exist/questions", headers=student_headers
+    )
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "PAST_PAPER_NOT_FOUND"
+
+
 def test_subject_mapping_rules() -> None:
     comparative = import_script.resolve_subject("Comparative Studies (NM)")
     assert comparative is not None

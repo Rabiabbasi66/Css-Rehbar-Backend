@@ -165,25 +165,34 @@ def _merge_syllabus_drafts(db, subjects: list[dict]) -> None:
 STUDY_NOTES_COLLECTION = "study_notes"
 
 
-def _merge_study_notes(db, subjects: list[dict]) -> None:
+def _merge_study_notes(
+    db, subjects: list[dict], *, include_personal_only: bool = True
+) -> None:
     """Append AI-drafted study notes to their syllabus draft topics.
 
     Read-time merge only — ``curriculum_subjects`` is never written, so
     reseeding cannot wipe drafts. Notes with ``status: "not_found"`` are
     shown as honest gaps; ``ai_draft`` notes carry citations.
+    ``personal_only``-scoped notes are excluded in production mode.
     """
+    query: dict = {}
+    if not include_personal_only:
+        query["sourceScope"] = {"$ne": "personal_only"}
     try:
-        notes = list(db[STUDY_NOTES_COLLECTION].find({}).sort("_id", 1))
+        notes = list(db[STUDY_NOTES_COLLECTION].find(query).sort("_id", 1))
     except Exception:
         logger.exception("Failed to load study notes")
-        return
-    if not notes:
-        return
+        notes = []
     by_topic = {note.get("topicId"): note for note in notes}
     for subject in subjects:
         for topic in subject.get("topics", []):
             topic_id = (topic.get("id") or "").removeprefix(SYLLABUS_TOPIC_PREFIX)
-            note = by_topic.get(topic_id)
+            is_syllabus_topic = (topic.get("id") or "").startswith(SYLLABUS_TOPIC_PREFIX)
+            note = by_topic.get(topic_id) if is_syllabus_topic else None
+            if is_syllabus_topic:
+                topic["lessonState"] = (
+                    note.get("status") if note else "none"
+                ) or "none"
             if note is None:
                 continue
             lesson_id = f"note-{topic_id}"
@@ -191,11 +200,19 @@ def _merge_study_notes(db, subjects: list[dict]) -> None:
             if any(l.get("id") == lesson_id for l in lessons):
                 continue
             if note.get("status") == "ai_draft":
-                citations = ", ".join(
-                    c.get("title") or c.get("url") or ""
-                    for c in (note.get("citations") or [])[:4]
+                citations = [
+                    {
+                        "title": c.get("title") or c.get("url") or "",
+                        "year": c.get("year"),
+                    }
+                    for c in (note.get("citations") or [])[:6]
+                ]
+                citation_text = ", ".join(
+                    f"{c['title']} ({c['year']})" if c.get("year") else c["title"]
+                    for c in citations
+                    if c["title"]
                 )
-                suffix = f" — sources: {citations}" if citations else ""
+                suffix = f" — sources: {citation_text}" if citation_text else ""
                 lessons.append(
                     {
                         "id": lesson_id,
@@ -204,6 +221,12 @@ def _merge_study_notes(db, subjects: list[dict]) -> None:
                         "summary": (note.get("body") or "")[:2000] + suffix,
                         "keyPoints": list(note.get("keyPoints") or []),
                         "quiz": [],
+                        "noteStatus": "ai_draft",
+                        "needsScholarReview": bool(note.get("needsScholarReview")),
+                        "needsHumanReview": bool(note.get("needsHumanReview")),
+                        "mayBeOutdated": bool(note.get("mayBeOutdated")),
+                        "freshnessNote": note.get("freshnessNote") or "",
+                        "sources": citations,
                     }
                 )
             else:
@@ -215,6 +238,7 @@ def _merge_study_notes(db, subjects: list[dict]) -> None:
                         "summary": "No allowed free source covers this topic yet — marked 'not found' rather than guessed.",
                         "keyPoints": [],
                         "quiz": [],
+                        "noteStatus": "not_found",
                     }
                 )
 
@@ -243,7 +267,59 @@ def seed_curriculum(db) -> dict:
     return {"subjects": upserted, "removed": removed}
 
 
-def list_curriculum(db) -> list[dict]:
+CURRENT_AFFAIRS_SUBJECT = "Current Affairs"
+
+
+def list_current_affairs(db, *, include_personal_only: bool = True) -> list[dict]:
+    """Current-affairs items built only from real dated official sources.
+
+    Each item is an AI-drafted ``study_notes`` document for the Current
+    Affairs subject that cites at least one source with a publication year.
+    ``personal_only``-scoped notes are included only in personal mode.
+    No MCQs are invented — ``mcqs`` stays empty until a verified question
+    pipeline exists.
+    """
+    query = {"subject": CURRENT_AFFAIRS_SUBJECT, "status": "ai_draft"}
+    if not include_personal_only:
+        query["sourceScope"] = {"$ne": "personal_only"}
+    try:
+        notes = list(
+            db[STUDY_NOTES_COLLECTION]
+            .find(query)
+            .sort([("updatedAt", -1), ("_id", 1)])
+            .limit(20)
+        )
+    except Exception:
+        logger.exception("Failed to load current affairs notes")
+        from app.errors import AppError
+
+        raise AppError(
+            503,
+            "DATABASE_UNAVAILABLE",
+            "The database is temporarily unavailable. Please try again.",
+        )
+    articles = []
+    for note in notes:
+        dated = [c for c in (note.get("citations") or []) if c.get("year")]
+        if not dated:
+            continue
+        first = dated[0]
+        articles.append(
+            {
+                "id": str(note.get("_id") or ""),
+                "title": note.get("title") or note.get("topicTitle") or "Current affairs note",
+                "source": first.get("title") or first.get("url") or "Official source",
+                "date": str(first.get("year")),
+                "category": note.get("paper") or CURRENT_AFFAIRS_SUBJECT,
+                "summary": (note.get("body") or "")[:600],
+                "keyAngles": [str(p) for p in (note.get("keyPoints") or [])[:5]],
+                "mcqs": [],
+            }
+        )
+    return articles
+
+
+def list_curriculum(db, *, include_personal_only: bool = True) -> list[dict]:
     try:
         documents = list(db.curriculum_subjects.find({}).sort("order", 1))
     except Exception:
@@ -267,5 +343,5 @@ def list_curriculum(db) -> list[dict]:
         subjects.append(subject)
     _merge_approved_mcqs(subjects, list_approved_mcqs(db))
     _merge_syllabus_drafts(db, subjects)
-    _merge_study_notes(db, subjects)
+    _merge_study_notes(db, subjects, include_personal_only=include_personal_only)
     return subjects

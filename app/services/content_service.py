@@ -230,7 +230,15 @@ def list_past_papers(db, subject: str = "All", year: str = "All") -> list[dict]:
             "DATABASE_UNAVAILABLE",
             "The database is temporarily unavailable. Please try again.",
         )
-    return [serialize_past_paper(document) for document in documents]
+    from app.services.past_questions import question_counts_by_paper
+
+    counts = question_counts_by_paper(db)
+    papers = []
+    for document in documents:
+        serialized = serialize_past_paper(document)
+        serialized["questionCount"] = counts.get(serialized["id"], 0)
+        papers.append(serialized)
+    return papers
 
 
 def get_past_paper_document(db, paper_id: str) -> dict:

@@ -19,6 +19,7 @@ from app.data.subjects import find_subject_by_title  # noqa: E402
 from app.services.content_service import PAST_PAPERS_COLLECTION  # noqa: E402
 from app.services.curriculum_service import seed_curriculum  # noqa: E402
 from app.services.file_storage import create_file_storage  # noqa: E402
+from app.services.past_questions import PAST_QUESTIONS_COLLECTION  # noqa: E402
 from app.services.firebase_auth import ensure_firebase_app  # noqa: E402
 from scripts.admin_role import change_user_role  # noqa: E402
 
@@ -235,6 +236,51 @@ def seed_test_mcqs():
     }
 
 
+def seed_level_test_mcqs():
+    """Seed the four approved MCQs that power the baseline level check.
+
+    Runs before the onboarding E2E tests; the larger seed-tests step runs
+    later and must not be required for the level test to appear.
+    """
+    settings, _ = _safe_test_settings()
+    db = get_database()
+    if db.name != E2E_TEST_DATABASE:
+        raise SystemExit(f"Refusing to modify unexpected database: {db.name}")
+    now = datetime.now(timezone.utc)
+    db.admin_mcqs.delete_many({"_id": {"$regex": "^e2e-lt-"}})
+    documents = []
+    for index in range(1, 5):
+        mcq_id = f"e2e-lt-{index:02d}"
+        documents.append(
+            {
+                "_id": mcq_id,
+                "id": mcq_id,
+                "subject": "Pakistan Affairs",
+                "year": 2024,
+                "prompt": f"E2E level test question {index}: choose the correct option.",
+                "options": [
+                    "Approved answer",
+                    "Distractor one",
+                    "Distractor two",
+                    "Distractor three",
+                ],
+                "correctIndex": 0,
+                "status": "approved",
+                "createdAt": now,
+                "updatedAt": now,
+                "createdBy": "e2e-test-script",
+                "reviewedAt": now,
+                "reviewedBy": "e2e-test-script",
+            }
+        )
+    db.admin_mcqs.insert_many(documents)
+    return {
+        "database": db.name,
+        "firebaseProject": settings.firebase_project_id,
+        "inserted": len(documents),
+    }
+
+
 E2E_PAST_PAPER_SPECS = [
     {
         "key": "pa-2024",
@@ -271,6 +317,7 @@ def seed_past_papers():
             except Exception:
                 pass
     db[PAST_PAPERS_COLLECTION].delete_many({"_id": {"$regex": "^e2e-pp-"}})
+    db[PAST_QUESTIONS_COLLECTION].delete_many({"paperId": {"$regex": "^e2e-pp-"}})
 
     now = datetime.now(timezone.utc)
     inserted = []
@@ -302,6 +349,68 @@ def seed_past_papers():
         }
         db[PAST_PAPERS_COLLECTION].insert_one(document)
         inserted.append(paper_id)
+
+    # Two extracted questions on the Pakistan Affairs paper so the
+    # questions panel and questionCount are exercised in E2E.
+    pa_paper_id = "e2e-pp-pa-2024"
+    db[PAST_QUESTIONS_COLLECTION].insert_many(
+        [
+            {
+                "_id": f"{pa_paper_id}#0001",
+                "paperId": pa_paper_id,
+                "fileName": "e2e-pakistan-affairs-2024.pdf",
+                "paperTitle": "Pakistan Affairs 2024",
+                "subject": "Pakistan Affairs",
+                "subjectGroup": "compulsory",
+                "paperCode": "PA",
+                "year": 2024,
+                "seq": 1,
+                "number": 1,
+                "questionType": "descriptive",
+                "answerStatus": "not_applicable",
+                "section": "Section A",
+                "page": 1,
+                "marks": 10,
+                "text": "E2E question: Discuss the Ideology of Pakistan.",
+                "options": [],
+                "subparts": [],
+                "source": "fpsc.gov.pk",
+                "provenance": "official",
+                "parserVersion": "e2e",
+                "tagStatus": "untagged",
+                "topicId": None,
+                "topicTitle": None,
+                "createdAt": now,
+            },
+            {
+                "_id": f"{pa_paper_id}#0002",
+                "paperId": pa_paper_id,
+                "fileName": "e2e-pakistan-affairs-2024.pdf",
+                "paperTitle": "Pakistan Affairs 2024",
+                "subject": "Pakistan Affairs",
+                "subjectGroup": "compulsory",
+                "paperCode": "PA",
+                "year": 2024,
+                "seq": 2,
+                "number": 2,
+                "questionType": "mcq",
+                "answerStatus": "no_answer",
+                "section": "Section B",
+                "page": 2,
+                "marks": 1,
+                "text": "E2E question: Which body frames the federal budget?",
+                "options": ["National Assembly", "Senate", "President", "Cabinet"],
+                "subparts": [],
+                "source": "fpsc.gov.pk",
+                "provenance": "official",
+                "parserVersion": "e2e",
+                "tagStatus": "untagged",
+                "topicId": None,
+                "topicTitle": None,
+                "createdAt": now,
+            },
+        ]
+    )
     return {
         "database": db.name,
         "firebaseProject": settings.firebase_project_id,
@@ -359,6 +468,7 @@ def main(argv=None):
             "reset",
             "users",
             "seed-tests",
+            "seed-level-test",
             "seed-past-papers",
             "set-created-at",
         ],
@@ -373,6 +483,8 @@ def main(argv=None):
         payload = reset_database()
     elif args.action == "seed-tests":
         payload = seed_test_mcqs()
+    elif args.action == "seed-level-test":
+        payload = seed_level_test_mcqs()
     elif args.action == "seed-past-papers":
         payload = seed_past_papers()
     elif args.action == "set-created-at":

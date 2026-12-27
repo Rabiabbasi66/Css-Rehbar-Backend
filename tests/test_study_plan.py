@@ -60,7 +60,10 @@ def test_get_study_plan_creates_default_plan_for_user(
     assert mongo_db.study_plans.count_documents({"uid": "uid-a"}) == 1
 
 
-def test_save_subjects_validates_and_persists(api_client: TestClient, token_verifier) -> None:
+def test_save_subjects_validates_and_persists(
+    api_client: TestClient, token_verifier, mongo_db
+) -> None:
+    _seed_level_test_mcqs(mongo_db)
     allow_user(token_verifier)
     headers = auth_header("token-a")
 
@@ -179,9 +182,33 @@ def test_users_have_independent_study_plans(
     assert mongo_db.study_plans.count_documents({}) == 2
 
 
+def _seed_level_test_mcqs(mongo_db, count=4) -> list[str]:
+    """Insert approved MCQs that form the real level-test pool."""
+    correct = [1, 0, 1, 0]
+    ids = []
+    for index in range(count):
+        mcq_id = f"lt-mcq-{index + 1}"
+        ids.append(mcq_id)
+        mongo_db.admin_mcqs.insert_one(
+            {
+                "_id": mcq_id,
+                "id": mcq_id,
+                "subject": "Pakistan Affairs",
+                "year": "2024",
+                "prompt": f"Diagnostic question {index + 1}?",
+                "options": ["Option A", "Option B", "Option C", "Option D"],
+                "correctIndex": correct[index % len(correct)],
+                "status": "approved",
+                "createdAt": f"2026-01-0{index + 1}T00:00:00Z",
+            }
+        )
+    return ids
+
+
 def test_level_test_questions_hide_answers_and_scoring_is_server_side(
-    api_client: TestClient, token_verifier
+    api_client: TestClient, token_verifier, mongo_db
 ) -> None:
+    ids = _seed_level_test_mcqs(mongo_db)
     allow_user(token_verifier)
     headers = auth_header("token-a")
 
@@ -189,6 +216,7 @@ def test_level_test_questions_hide_answers_and_scoring_is_server_side(
     assert questions_response.status_code == 200
     questions = questions_response.json()["questions"]
     assert len(questions) == 4
+    assert [q["id"] for q in questions] == ids
     assert all("correctIndex" not in question for question in questions)
     assert all("explanation" not in question for question in questions)
 
@@ -202,14 +230,14 @@ def test_level_test_questions_hide_answers_and_scoring_is_server_side(
     extra = api_client.post(
         "/api/study-plan/level-test",
         headers=headers,
-        json={"skipped": False, "answers": {"lt-1": 1}, "correctIndex": 1},
+        json={"skipped": False, "answers": {ids[0]: 1}, "correctIndex": 1},
     )
     assert extra.status_code == 422
 
     invalid_option = api_client.post(
         "/api/study-plan/level-test",
         headers=headers,
-        json={"skipped": False, "answers": {"lt-1": 9}},
+        json={"skipped": False, "answers": {ids[0]: 9}},
     )
     assert invalid_option.status_code == 422
 
@@ -223,7 +251,10 @@ def test_level_test_questions_hide_answers_and_scoring_is_server_side(
     response = api_client.post(
         "/api/study-plan/level-test",
         headers=headers,
-        json={"skipped": False, "answers": {"lt-1": 1, "lt-2": 0, "lt-3": 1, "lt-4": 0}},
+        json={
+            "skipped": False,
+            "answers": {ids[0]: 1, ids[1]: 0, ids[2]: 1, ids[3]: 0},
+        },
     )
     assert response.status_code == 200
     body = response.json()
@@ -238,7 +269,7 @@ def test_level_test_questions_hide_answers_and_scoring_is_server_side(
     developing = api_client.post(
         "/api/study-plan/level-test",
         headers=headers,
-        json={"skipped": False, "answers": {"lt-1": 1, "lt-2": 0, "lt-3": 0}},
+        json={"skipped": False, "answers": {ids[0]: 1, ids[1]: 0, ids[2]: 0}},
     )
     assert developing.json()["levelTestResult"]["score"] == 2
     assert developing.json()["levelTestResult"]["level"] == "Developing"
@@ -246,7 +277,7 @@ def test_level_test_questions_hide_answers_and_scoring_is_server_side(
     weak = api_client.post(
         "/api/study-plan/level-test",
         headers=headers,
-        json={"skipped": False, "answers": {"lt-1": 0}},
+        json={"skipped": False, "answers": {ids[0]: 0}},
     )
     assert weak.json()["levelTestResult"]["score"] == 0
     assert weak.json()["levelTestResult"]["level"] == "Needs Core Review"
@@ -254,7 +285,7 @@ def test_level_test_questions_hide_answers_and_scoring_is_server_side(
     skipped = api_client.post(
         "/api/study-plan/level-test",
         headers=headers,
-        json={"skipped": True, "answers": {"lt-1": 1}},
+        json={"skipped": True, "answers": {ids[0]: 1}},
     )
     assert skipped.status_code == 200
     assert skipped.json()["levelTestResult"] == {"skipped": True, "level": "Not assessed yet"}
